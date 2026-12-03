@@ -23,6 +23,7 @@ struct ServoJStreamRequest
   double period_sec{0.004};
   uint8_t communication_type{1};
   std::string goal_id;
+  int64_t first_send_deadline_mono_ns{0};
 };
 
 struct ServoJStreamMetrics
@@ -54,9 +55,15 @@ struct ServoJQueueSnapshot
   uint64_t sequence{0};
 };
 
+inline constexpr double kRegulatedServoJFiveSdkSec = 0.005;
+inline constexpr double kRegulatedServoJFiveHostSec = 0.005005;
+inline constexpr size_t kRegulatedServoJFivePrefixSamples = 130;
+
 struct ServoJQueueConfig
 {
   bool enabled{false};
+  // Coalesce identical hold targets, retaining their original logical sample indices.
+  bool pair_stationary_prefix{false};
   size_t prefix_samples{100};
   int target_queue{20};
   int maximum_queue{32};
@@ -74,6 +81,7 @@ struct ServoJStreamerConfig
   double minimum_period_sec{0.001};
   double maximum_period_sec{0.016};
   double maximum_joint_step_deg{1.0};
+  double maximum_joint_acceleration_deg_s2{720.0};
   double deadline_tolerance_sec{0.00025};
   // Fatal lateness budget for a single command. Best-effort hosts (Docker/CFS,
   // no RT scheduling) regularly overshoot a 4 ms deadline by several
@@ -121,6 +129,7 @@ struct ServoJTraceSample
   uint64_t queue_sequence{0};
   int64_t queue_age_ns{0};
   int64_t scheduled_interval_ns{0};
+  double sdk_cmdt_sec{0.0};
   // 0=fixed timing, 1=stationary prefill, 2=queue regulation.
   unsigned queue_phase{0};
 };
@@ -192,6 +201,8 @@ public:
     const ServoJStreamMetrics & metrics, bool include_samples = true) const;
 
 private:
+  bool validate_request(
+    const ServoJStreamRequest & request, std::string & reason, bool initial) const;
   int stop_once();
   void record_trace(const ServoJTraceSample & sample);
   void finish_with_stop_and_end(ServoJStreamMetrics & metrics, int communication_type);

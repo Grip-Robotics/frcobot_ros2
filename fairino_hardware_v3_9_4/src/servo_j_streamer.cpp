@@ -5,6 +5,8 @@
 #include <algorithm>
 #include <cmath>
 #include <climits>
+#include <cstdio>
+#include <cstdlib>
 #include <ctime>
 #include <iomanip>
 #include <sstream>
@@ -15,6 +17,51 @@ namespace
 double nanoseconds_to_milliseconds(int64_t nanoseconds)
 {
   return static_cast<double>(nanoseconds) / 1.0e6;
+}
+
+// SDK 2.3.4 serializes UDP joint targets to three decimals. Validate the
+// transmitted sequence on the SDK period, including the final stationary hold.
+bool validate_rounded_setpoints(
+  const std::vector<double> & targets, double sdk_period, double maximum_step,
+  double max_acceleration_deg_s2, bool stationary_start, std::string & reason)
+{
+  constexpr size_t axes = 6;
+  const double max_second_difference = max_acceleration_deg_s2 * sdk_period * sdk_period;
+  constexpr double tolerance_deg = 1e-9;
+  std::array<double, axes> previous{}, previous_steps{};
+  for (size_t offset = 0; offset <= targets.size(); offset += axes) {
+    for (size_t joint = 0; joint < axes; ++joint) {
+      double rounded = previous[joint];
+      if (offset < targets.size()) {
+        char serialized[64];
+        const int length = std::snprintf(serialized, sizeof(serialized), "%.3f", targets[offset + joint]);
+        if (length < 0 || static_cast<size_t>(length) >= sizeof(serialized)) {
+          reason = "ServoJ joint position is too large for wire rounding";
+          return false;
+        }
+        rounded = std::strtod(serialized, nullptr);
+      }
+      if (offset > 0) {
+        const double step = rounded - previous[joint];
+        const double second_difference = std::abs(step - previous_steps[joint]);
+        if (std::abs(step) > maximum_step + tolerance_deg ||
+          ((stationary_start || offset > axes) &&
+          second_difference > max_second_difference + tolerance_deg))
+        {
+          std::ostringstream message;
+          message << "Rounded ServoJ setpoints exceed the command limits at sample "
+            << offset / axes << ", joint J" << joint + 1
+            << " (step " << std::abs(step) << " deg, acceleration "
+            << second_difference / (sdk_period * sdk_period) << " deg/s^2)";
+          reason = message.str();
+          return false;
+        }
+        previous_steps[joint] = step;
+      }
+      previous[joint] = rounded;
+    }
+  }
+  return true;
 }
 
 }  // namespace
@@ -52,11 +99,19 @@ ServoJStreamer::ServoJStreamer(
 
 bool ServoJStreamer::validate(const ServoJStreamRequest & request, std::string & reason) const
 {
+  return validate_request(request, reason, true);
+}
+
+bool ServoJStreamer::validate_request(
+  const ServoJStreamRequest & request, std::string & reason, bool initial) const
+{
   if (!config_.servo_start.validate(reason)) {return false;}
   if (!std::isfinite(config_.minimum_period_sec) ||
     !std::isfinite(config_.maximum_period_sec) || config_.minimum_period_sec <= 0.0 ||
     config_.maximum_period_sec < config_.minimum_period_sec ||
     !std::isfinite(config_.maximum_joint_step_deg) || config_.maximum_joint_step_deg <= 0.0 ||
+    !std::isfinite(config_.maximum_joint_acceleration_deg_s2) ||
+    config_.maximum_joint_acceleration_deg_s2 <= 0.0 ||
     !std::isfinite(config_.deadline_tolerance_sec) || config_.deadline_tolerance_sec < 0.0 ||
     !std::isfinite(config_.maximum_lateness_sec) ||
     !std::isfinite(config_.feedback_period_sec) || config_.feedback_period_sec < 0.0 ||
@@ -86,10 +141,17 @@ bool ServoJStreamer::validate(const ServoJStreamRequest & request, std::string &
     reason = "communication_type must be 1 (FAIRINO UDP port 20007)";
     return false;
   }
-  if (config_.queue.first_send_deadline_mono_ns && !config_.queue.enabled) {
+  if ((request.first_send_deadline_mono_ns != 0 || config_.queue.first_send_deadline_mono_ns) &&
+    !config_.queue.enabled)
+  {
     reason = "absolute first-send scheduling requires experimental queue regulation";
     return false;
   }
+  const bool regulated_5ms = config_.queue.enabled &&
+    std::abs(config_.sdk_cmdt_override_sec - kRegulatedServoJFiveSdkSec) <= 1e-12;
+  const double maximum_joint_step_deg = regulated_5ms ?
+    std::min(config_.maximum_joint_step_deg, 180.0 * kRegulatedServoJFiveSdkSec) :
+    config_.maximum_joint_step_deg;
   for (size_t index = 0; index < request.joints_deg.size(); ++index) {
     if (!std::isfinite(request.joints_deg[index])) {
       reason = "every joint target must be finite";
@@ -97,26 +159,35 @@ bool ServoJStreamer::validate(const ServoJStreamRequest & request, std::string &
     }
     if (index >= 6 &&
       std::abs(request.joints_deg[index] - request.joints_deg[index - 6]) >
-      config_.maximum_joint_step_deg)
+      maximum_joint_step_deg)
     {
       std::ostringstream message;
-      message << "adjacent samples exceed the " << config_.maximum_joint_step_deg <<
+      message << "adjacent samples exceed the " << maximum_joint_step_deg <<
         " degree ServoJ command limit at sample " << (index / 6) << ", joint " <<
         (index % 6);
       reason = message.str();
       return false;
     }
   }
-  if (config_.queue.enabled) {
+  if (config_.queue.enabled && initial) {
     const auto & queue = config_.queue;
-    if (!queue.read || queue.prefix_samples < 2 ||
+    const bool valid_cadence = regulated_5ms ?
+      std::abs(request.period_sec - kRegulatedServoJFiveHostSec) <= 1e-12 &&
+      queue.prefix_samples == kRegulatedServoJFivePrefixSamples :
+      std::abs(request.period_sec - 0.006006) <= 1e-12 &&
+      std::abs(config_.sdk_cmdt_override_sec - 0.006) <= 1e-12;
+    if (!queue.read || !valid_cadence || queue.prefix_samples < 2 ||
       queue.prefix_samples >= request.joints_deg.size() / 6 ||
       queue.target_queue < 2 || queue.target_queue > 29 || queue.maximum_queue > 32 ||
-      queue.maximum_queue < queue.target_queue + 3 ||
-      std::abs(request.period_sec - 0.006006) > 1e-12 ||
-      std::abs(config_.sdk_cmdt_override_sec - 0.006) > 1e-12)
+      queue.maximum_queue < queue.target_queue + 3)
     {
-      reason = "invalid experimental queue configuration (requires 6.006/6 ms)";
+      reason = "invalid experimental queue configuration (requires 5.005/5 or 6.006/6 ms)";
+      return false;
+    }
+    if (queue.pair_stationary_prefix && queue.prefix_samples == 100 && !regulated_5ms &&
+      (config_.maximum_period_sec < .012 || queue.target_queue != 20 || queue.maximum_queue != 32))
+    {
+      reason = "paired prefix requires 12 ms SDK support and the commissioned 20/32 queue bounds";
       return false;
     }
     for (size_t index = 6; index < queue.prefix_samples * 6; ++index) {
@@ -124,6 +195,16 @@ bool ServoJStreamer::validate(const ServoJStreamRequest & request, std::string &
         reason = "queue prefill prefix must contain identical stationary targets";
         return false;
       }
+    }
+  }
+  if (config_.queue.enabled) {
+    // Retired history can begin in motion; retained samples still cover the future splice.
+    if (!validate_rounded_setpoints(
+        request.joints_deg, config_.sdk_cmdt_override_sec,
+        std::min(1.0, maximum_joint_step_deg), config_.maximum_joint_acceleration_deg_s2,
+        initial, reason))
+    {
+      return false;
     }
   }
   return true;
@@ -163,8 +244,8 @@ bool ServoJStreamer::replace_tail(
   uint64_t expected_revision, uint64_t start_sample, const std::vector<double> & tail,
   uint64_t & revision, std::string & reason)
 {
-  if (config_.queue.enabled) {
-    reason = "tail replacement is disabled for experimental queue regulation";
+  if (config_.queue.enabled && start_sample < config_.queue.prefix_samples) {
+    reason = "tail replacement cannot modify the stationary prefix";
     return false;
   }
   std::shared_ptr<const std::vector<double>> original;
@@ -197,7 +278,7 @@ bool ServoJStreamer::replace_tail(
   ServoJStreamRequest check;
   check.joints_deg = *updated;
   check.period_sec = period;
-  if (!validate(check, reason)) {return false;}
+  if (!validate_request(check, reason, false)) {return false;}
   {
     // Allocation and validation happen outside the realtime stream lock.
     std::lock_guard<std::mutex> lock(buffer_mutex_);
@@ -319,7 +400,7 @@ ServoJStreamMetrics ServoJStreamer::run_reserved(
     }
   }
 
-  int64_t first_deadline_ns = 0;
+  int64_t first_deadline_ns = request.first_send_deadline_mono_ns;
   auto wait_empty_until = [&](int64_t until) -> const char * {
       for (;;) {
         if (cancel_requested_.load()) {
@@ -339,6 +420,12 @@ ServoJStreamMetrics ServoJStreamer::run_reserved(
   if (config_.queue.first_send_deadline_mono_ns) {
     try {first_deadline_ns = config_.queue.first_send_deadline_mono_ns();}
     catch (...) {metrics.message = "Absolute first-send deadline callback failed"; return metrics;}
+    if (first_deadline_ns == 0) {
+      metrics.message = "Absolute first-send deadline callback returned zero";
+      return metrics;
+    }
+  }
+  if (first_deadline_ns != 0) {
     metrics.first_send_deadline_mono_ns = first_deadline_ns;
     const int64_t now = clock_.now_nanoseconds();
     if (now < 0 || first_deadline_ns <= now || first_deadline_ns - now < 20000000LL ||
@@ -403,10 +490,19 @@ ServoJStreamMetrics ServoJStreamer::run_reserved(
   int64_t scheduled_deadline_ns = start_ns;
   int64_t chosen_interval_ns = period_ns;
   uint64_t pacing_sequence = 0;
+  const bool paired_prefix = queue_enabled && config_.queue.pair_stationary_prefix &&
+    config_.queue.prefix_samples == 100 &&
+    std::abs(sdk_cmdt_sec - 0.006) < 1e-12;
+  // Pair the initial fill only; the remaining holds restore the ordinary queue before motion.
+  constexpr uint64_t paired_fill_samples = 66;
+  const int64_t prefix_interval_ns = paired_prefix ? period_ns * 4 / 3 : 0;
+  uint64_t represented_samples = 1;
   ServoJCallTiming last_call_timing{};
-  for (uint64_t sample = 0; ; ++sample) {
+  for (uint64_t sample = 0; ; sample += represented_samples) {
+    represented_samples = paired_prefix && sample < paired_fill_samples ? 2 : 1;
     ServoJTraceSample trace;
     trace.sample_index = sample;
+    trace.sdk_cmdt_sec = sdk_cmdt_sec * represented_samples;
     const bool tracing = !trace_.empty();
     trace.loop_begin_ns = tracing ? clock_.now_nanoseconds() : 0;
     auto record_sample = [&]() {
@@ -424,7 +520,7 @@ ServoJStreamMetrics ServoJStreamer::run_reserved(
       }
       std::copy_n(buffer_->begin() + (sample - buffer_offset_) * 6, 6, joints.begin());
       sample_revision = revision_;
-      next_sample_ = sample + 1;
+      next_sample_ = sample + represented_samples;
     }
     trace.buffer_ready_ns = tracing ? clock_.now_nanoseconds() : 0;
     trace.revision = sample_revision;
@@ -451,7 +547,11 @@ ServoJStreamMetrics ServoJStreamer::run_reserved(
         finish_with_stop_and_end(metrics, communication_type);
         return metrics;
       }
-      if (!metrics.queue_primed) {
+      if (paired_prefix && sample <= paired_fill_samples) {
+        chosen_interval_ns = prefix_interval_ns;
+      } else if (paired_prefix && sample < config_.queue.prefix_samples) {
+        chosen_interval_ns = period_ns;
+      } else if (!metrics.queue_primed) {
         chosen_interval_ns = 4000000LL;
       } else if (queue_snapshot.sequence != pacing_sequence) {
         const int deviation = queue_snapshot.queue_length - config_.queue.target_queue;
@@ -486,13 +586,15 @@ ServoJStreamMetrics ServoJStreamer::run_reserved(
       finish_with_stop_and_end(metrics, communication_type);
       return metrics;
     }
+    const int64_t lateness_interval_ns = paired_prefix &&
+      sample < config_.queue.prefix_samples ? 4000000LL : chosen_interval_ns;
     const int64_t wake_lateness_ns = wake_ns - deadline_ns;
     const bool deadline_missed_before_call = wake_lateness_ns > tolerance_ns;
     if (deadline_missed_before_call) {
       ++metrics.missed_deadlines;
     }
     if (wake_lateness_ns > fatal_lateness_ns ||
-      (queue_enabled && wake_lateness_ns >= chosen_interval_ns)) {
+      (queue_enabled && wake_lateness_ns >= lateness_interval_ns)) {
       record_sample();
       metrics.message = format_timing_failure(
         "ServoJ timing failure: command deadline exceeded maximum lateness",
@@ -527,7 +629,7 @@ ServoJStreamMetrics ServoJStreamer::run_reserved(
     trace.command_id = command_id;
     trace.sdk_enter_ns = tracing ? clock_.now_nanoseconds() : 0;
     error = robot_.servo_j(
-      joints, static_cast<float>(sdk_cmdt_sec), command_id, communication_type);
+      joints, static_cast<float>(sdk_cmdt_sec * represented_samples), command_id, communication_type);
     trace.sdk_return_ns = tracing ? clock_.now_nanoseconds() : 0;
     trace.sdk_error = error;
     trace.timing = robot_.last_servo_j_timing();
@@ -545,7 +647,7 @@ ServoJStreamMetrics ServoJStreamer::run_reserved(
       stream_start_ros_ns = ros_now ? ros_now() : 0;
       trace_start_ros_ns_ = stream_start_ros_ns;
     }
-    ++metrics.samples_sent;
+    metrics.samples_sent += represented_samples;
     metrics.last_command_id = static_cast<uint64_t>(command_id);
     last_call_timing = trace.timing;
 
@@ -569,7 +671,7 @@ ServoJStreamMetrics ServoJStreamer::run_reserved(
     }
     previous_send_ns = sent_ns;
     if (sent_lateness_ns > fatal_lateness_ns ||
-      (queue_enabled && sent_lateness_ns >= chosen_interval_ns)) {
+      (queue_enabled && sent_lateness_ns >= lateness_interval_ns)) {
       record_sample();
       metrics.message = format_timing_failure(
         "ServoJ timing failure: SDK command completed after maximum lateness",
@@ -742,6 +844,7 @@ void ServoJStreamer::write_trace(
       ",\"queue_received_mono_ns\":" << sample.queue_received_mono_ns <<
       ",\"queue_sequence\":" << sample.queue_sequence <<
       ",\"queue_age_ns\":" << sample.queue_age_ns <<
+      ",\"sdk_cmdt_sec\":" << sample.sdk_cmdt_sec <<
       ",\"scheduled_interval_ns\":" << sample.scheduled_interval_ns <<
       ",\"joints_deg\":";
     json_six(out, sample.joints_deg);

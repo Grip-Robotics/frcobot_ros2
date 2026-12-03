@@ -1,5 +1,7 @@
 #include "fairino_hardware/servo_j_streamer.hpp"
 #include "fairino_hardware/servo_j_diagnostics.hpp"
+#include "fairino_hardware/regulated_queue_feedback.hpp"
+#include "robot_types.h"
 
 #include <gtest/gtest.h>
 
@@ -177,6 +179,189 @@ TEST(ServoJStreamerValidation, RejectsMalformedAndUnsafeGoals)
   request = valid_request();
   request.communication_type = 0;
   EXPECT_FALSE(streamer.validate(request, reason));
+}
+
+TEST(ServoJStreamerValidation, ChecksRoundedAccelerationOnScheduledSixMillisecondStream)
+{
+  using namespace fairino_hardware;
+  MockRobot robot;
+  FakeClock clock;
+  ServoJStreamerConfig config;
+  config.queue.enabled = true;
+  config.queue.read = [](ServoJQueueSnapshot &) {return true;};
+  config.sdk_cmdt_override_sec = .006;
+  ServoJStreamer streamer(robot, clock, config);
+
+  ServoJStreamRequest request;
+  request.period_sec = .006006;
+  request.communication_type = 1;
+  request.joints_deg.assign((config.queue.prefix_samples + 1) * 6, -30.00049);
+  std::string reason;
+  // 0.0258 deg before serialization, 0.026 deg on the wire.
+  request.joints_deg[request.joints_deg.size() - 6] = -30.02629;
+  EXPECT_FALSE(streamer.validate(request, reason));
+  EXPECT_NE(reason.find("Rounded ServoJ setpoints"), std::string::npos);
+  EXPECT_NE(reason.find("joint J1"), std::string::npos);
+  // 0.025 deg on the wire stays below 720 deg/s^2 on a 6 ms grid.
+  request.joints_deg[request.joints_deg.size() - 6] = -30.0252;
+  EXPECT_TRUE(streamer.validate(request, reason));
+
+  config.maximum_joint_acceleration_deg_s2 = 900.0;
+  ServoJStreamer higher_limit(robot, clock, config);
+  request.joints_deg[request.joints_deg.size() - 6] = -30.0322;
+  EXPECT_FALSE(streamer.validate(request, reason));
+  EXPECT_TRUE(higher_limit.validate(request, reason));
+  request.joints_deg[request.joints_deg.size() - 6] = -30.0332;
+  EXPECT_FALSE(higher_limit.validate(request, reason));
+  for (const double invalid : std::array<double, 4>{0.0, -1.0, NAN, INFINITY}) {
+    config.maximum_joint_acceleration_deg_s2 = invalid;
+    ServoJStreamer invalid_limit(robot, clock, config);
+    EXPECT_FALSE(invalid_limit.validate(request, reason));
+    EXPECT_EQ(reason, "invalid ServoJ driver configuration");
+  }
+  EXPECT_TRUE(robot.calls.empty());
+}
+
+void seal_native_state(ROBOT_STATE_PKG & state)
+{
+  state.data_len = sizeof(state) - 7;
+  state.check_sum = 0;
+  const auto * bytes = reinterpret_cast<const uint8_t *>(&state);
+  for (size_t i = 0; i < sizeof(state) - sizeof(state.check_sum); ++i) {
+    state.check_sum = static_cast<uint16_t>(state.check_sum + bytes[i]);
+  }
+}
+
+TEST(RegulatedQueueFeedback, CorruptFrameCannotLatchOverspeedOrRefreshFeedback)
+{
+  using Feedback = fairino_hardware::RegulatedQueueFeedback;
+  Feedback feedback;
+  ROBOT_STATE_PKG state{};
+  state.frame_head = 0x5a5a;
+  state.rbtEnableState = state.robot_state = state.program_state = 1;
+  feedback.arm({}, 1000000000LL);
+  for (int ms : {5, 10}) {
+    ++state.frame_cnt;
+    state.robotTime.millisecond = ms;
+    seal_native_state(state);
+    feedback.observe(state, 1000000000LL + ms * 1000000LL);
+  }
+  fairino_hardware::ServoJQueueSnapshot before{}, after{};
+  ASSERT_TRUE(feedback.read(before));
+  ++state.frame_cnt;
+  state.robotTime.millisecond = 15;
+  state.actual_qd[5] = 100.;
+  seal_native_state(state);
+  state.actual_qd[5] = 1020.97;
+  ASSERT_FALSE(fairino_hardware::valid_native_state_snapshot(state));
+  for (int ms : {15, 20}) {
+    feedback.observe(state, 1000000000LL + ms * 1000000LL);
+    EXPECT_EQ(feedback.fault(), Feedback::Fault::None);
+    ASSERT_TRUE(feedback.read(after));
+    EXPECT_EQ(after.received_mono_ns, before.received_mono_ns);
+    EXPECT_EQ(after.sequence, before.sequence);
+  }
+  // A valid next frame restores progress; a checksummed overspeed still stops.
+  state.robotTime.millisecond = 25;
+  state.actual_qd[5] = 100.;
+  seal_native_state(state);
+  feedback.observe(state, 1025000000LL);
+  ASSERT_TRUE(feedback.read(after));
+  EXPECT_EQ(after.received_mono_ns, 1025000000LL);
+  ++state.frame_cnt;
+  state.robotTime.millisecond = 30;
+  state.actual_qd[5] = 1020.97;
+  seal_native_state(state);
+  feedback.observe(state, 1030000000LL);
+  EXPECT_EQ(feedback.fault(), Feedback::Fault::JointState);
+  EXPECT_FALSE(feedback.read(after));
+}
+
+TEST(RegulatedQueueFeedback, RejectsNativeFrameWithWrongHeaderLengthOrChecksum)
+{
+  ROBOT_STATE_PKG state{};
+  state.frame_head = 0x5a5a;
+  seal_native_state(state);
+  ASSERT_TRUE(fairino_hardware::valid_native_state_snapshot(state));
+  --state.frame_head;
+  seal_native_state(state);
+  EXPECT_FALSE(fairino_hardware::valid_native_state_snapshot(state));
+  state.frame_head = 0x5a5a;
+  seal_native_state(state);
+  --state.data_len;
+  EXPECT_FALSE(fairino_hardware::valid_native_state_snapshot(state));
+  seal_native_state(state);
+  ++state.check_sum;
+  EXPECT_FALSE(fairino_hardware::valid_native_state_snapshot(state));
+}
+
+TEST(RegulatedQueueFeedback, RetainsFirstOverspeedFrameAndClearsItAtNextArm)
+{
+  using Feedback = fairino_hardware::RegulatedQueueFeedback;
+  Feedback feedback;
+  ROBOT_STATE_PKG state{};
+  state.robotTime.hour = 12;
+  state.robotTime.minute = 0;
+  state.robotTime.second = 0;
+  state.frame_head = 0x5a5a;
+  state.rbtEnableState = state.robot_state = state.program_state = 1;
+  state.mc_queue_len = 21;
+  feedback.arm({}, 1000000000LL);
+  state.frame_cnt = 80;
+  state.robotTime.millisecond = 10;
+  state.actual_qd[5] = -210.05;
+  seal_native_state(state);
+  feedback.observe(state, 1010000000LL, 123456789LL);
+  ASSERT_EQ(feedback.fault(), Feedback::Fault::JointState);
+  state.frame_cnt = 81;
+  state.robotTime.millisecond = 20;
+  state.actual_qd[5] = -223.;
+  seal_native_state(state);
+  feedback.observe(state, 1020000000LL, 123456999LL);
+  const auto message = feedback.describe_latched_fault();
+  EXPECT_NE(message.find("J6: reported speed exceeds 210 deg/s"), std::string::npos);
+  EXPECT_NE(message.find("reported_speed_deg_s=-210.05"), std::string::npos);
+  EXPECT_NE(message.find("controller_ms_of_day=43200010"), std::string::npos);
+  EXPECT_NE(message.find("queue=21"), std::string::npos);
+  EXPECT_NE(message.find("received_ros_ns=123456789"), std::string::npos);
+  EXPECT_EQ(message.find("-223"), std::string::npos);
+  feedback.arm({}, 1030000000LL);
+  EXPECT_EQ(feedback.describe_latched_fault(), "no pending feedback fault");
+}
+
+TEST(RegulatedQueueFeedback, UsesReportedSpeedWithoutPositionDerivedPeakChecks)
+{
+  using Feedback = fairino_hardware::RegulatedQueueFeedback;
+  Feedback feedback;
+  ROBOT_STATE_PKG state{};
+  state.frame_head = 0x5a5a;
+  state.rbtEnableState = state.robot_state = state.program_state = 1;
+  state.mc_queue_len = 20;
+  feedback.arm({}, 1000000000LL);
+  auto observe = [&](int ms, double position, double speed) {
+      state.robotTime.millisecond = ms;
+      ++state.frame_cnt;
+      state.jt_cur_pos[3] = position;
+      state.actual_qd[3] = speed;
+      seal_native_state(state);
+      feedback.observe(state, 1000000000LL + ms * 1000000LL);
+    };
+  observe(5, -97.25, 160.531);
+  observe(10, -96.12, 160.531);
+  EXPECT_EQ(feedback.fault(), Feedback::Fault::None);
+  fairino_hardware::ServoJQueueSnapshot snapshot{};
+  ASSERT_TRUE(feedback.read(snapshot));
+  EXPECT_EQ(snapshot.received_mono_ns, 1010000000LL);
+  int ms = 10;
+  for (double speed : {194.752, 210.0, -210.0}) {
+    observe(ms += 5, -95.5, speed);
+    EXPECT_EQ(feedback.fault(), Feedback::Fault::None);
+    ASSERT_TRUE(feedback.read(snapshot));
+    EXPECT_EQ(snapshot.received_mono_ns, 1000000000LL + ms * 1000000LL);
+  }
+  observe(30, -95.5, 210.05);
+  EXPECT_EQ(feedback.fault(), Feedback::Fault::JointState);
+  EXPECT_FALSE(feedback.read(snapshot));
 }
 
 TEST(ServoJStreamerExecution, UsesAbsoluteDeadlinesUdpAndIncreasingIds)
@@ -1051,7 +1236,11 @@ public:
   int servo_j(const std::array<double, 6> & joints, float period, int id, int type) override
   {
     const auto sent = clock->now;
-    execution_end = std::max(execution_end, sent) + consumption_ns;
+    const auto arrival = std::max(sent, last_arrival) + transport_service_ns;
+    last_arrival = arrival;
+    arrivals.push_back(arrival);
+    maximum_reply_ns = std::max(maximum_reply_ns, arrival - sent);
+    execution_end = std::max(execution_end, arrival) + consumption_ns * std::llround(period / .006);
     commands.emplace_back(sent, execution_end);
     return MockRobot::servo_j(joints, period, id, type);
   }
@@ -1066,8 +1255,10 @@ public:
     if (arrival != snapshot.received_mono_ns) {
       snapshot.received_mono_ns = arrival;
       snapshot.sequence = 1 + static_cast<uint64_t>((arrival - origin) / 10000000LL);
-      snapshot.queue_length = static_cast<int>(std::count_if(commands.begin(), commands.end(),
-        [&](const auto & command) {return command.first < arrival && command.second > arrival;}));
+      snapshot.queue_length = 0;
+      for (size_t i = 0; i < commands.size(); ++i) {
+        if (arrivals[i] < arrival && commands[i].second > arrival) {++snapshot.queue_length;}
+      }
     }
     out = snapshot;
     if (alter) {alter(out);}
@@ -1083,6 +1274,8 @@ public:
     return result;
   }
   int64_t origin, execution_end{0}, ended_at{0}, consumption_ns{6006000};
+  int64_t last_arrival{0}, transport_service_ns{0}, maximum_reply_ns{0};
+  std::vector<int64_t> arrivals;
   int64_t started_at{0}, start_duration_ns{0};
   bool available{true};
   fairino_hardware::ServoJQueueSnapshot snapshot{};
@@ -1129,6 +1322,132 @@ TEST(ServoJQueue, PrimesRegulatesAndDrainsBeforeEnd)
   EXPECT_NE(trace.str().find("\"queue_phase\":2"), std::string::npos);
 }
 
+TEST(ServoJQueue, PairedPrefixKeepsExecutionTimeAndMovingSamples)
+{
+  FakeClock clock;
+  QueueModelRobot robot(clock);
+  auto config = robot.config();
+  config.queue.pair_stationary_prefix = true;
+  fairino_hardware::ServoJStreamer streamer(robot, clock, config);
+  const auto request = queue_request();
+  std::string reason;
+  ASSERT_TRUE(streamer.reserve(request, reason)) << reason;
+  const auto result = streamer.run_reserved(request);
+  ASSERT_TRUE(result.success) << result.message;
+  ASSERT_EQ(robot.commands.size(), 367U);
+  ASSERT_EQ(result.samples_sent, 400U);
+  for (size_t i = 0; i < 33; ++i) {
+    EXPECT_NEAR(robot.periods[i], .012, 1e-8);
+    EXPECT_EQ(robot.commands[i].first, robot.origin + static_cast<int64_t>(i) * 8008000);
+    EXPECT_EQ(robot.commands[i].second, robot.origin + static_cast<int64_t>(i+1) * 12012000);
+  }
+  EXPECT_EQ(robot.commands[33].first, robot.origin + 264264000);
+  EXPECT_EQ(robot.commands[67].second, robot.origin + 101 * 6006000LL);
+  for (size_t i = 33; i < robot.commands.size(); ++i) {
+    EXPECT_NEAR(robot.periods[i], .006, 1e-8);
+    for (size_t j = 0; j < 6; ++j) {
+      EXPECT_EQ(robot.targets[i][j], request.joints_deg[(i+33)*6+j]);
+    }
+  }
+  EXPECT_EQ(robot.execution_end, robot.origin + 400 * 6006000LL);
+  EXPECT_EQ(std::count(robot.calls.begin(), robot.calls.end(), "stop"), 0);
+}
+
+TEST(ServoJQueue, PairedPrefixAvoidsReplyBacklogAtFiveAndAHalfMillisecondService)
+{
+  for (const bool paired : {false, true}) {
+    FakeClock clock;
+    QueueModelRobot robot(clock);
+    robot.transport_service_ns = 5500000;
+    auto config = robot.config();
+    config.queue.pair_stationary_prefix = paired;
+    fairino_hardware::ServoJStreamer streamer(robot, clock, config);
+    std::string reason;
+    ASSERT_TRUE(streamer.reserve(queue_request(), reason));
+    const auto result = streamer.run_reserved(queue_request());
+    if (paired) {
+      ASSERT_TRUE(result.success) << result.message;
+      EXPECT_EQ(robot.maximum_reply_ns, 5500000);
+      EXPECT_EQ(robot.execution_end, robot.origin + 5500000 + 400*6006000LL);
+    } else {
+      EXPECT_GT(robot.maximum_reply_ns, 50000000);
+      EXPECT_FALSE(result.success);
+    }
+  }
+}
+
+TEST(ServoJQueue, PairedPrefixRetainsFourMillisecondFatalLatenessAndSdkBounds)
+{
+  FakeClock clock;
+  QueueModelRobot robot(clock);
+  auto config = robot.config();
+  config.queue.pair_stationary_prefix = true;
+  config.maximum_period_sec = .008;
+  fairino_hardware::ServoJStreamer invalid(robot, clock, config);
+  std::string reason;
+  EXPECT_FALSE(invalid.reserve(queue_request(), reason));
+  EXPECT_TRUE(robot.calls.empty());
+  config.maximum_period_sec = .016;
+  fairino_hardware::ServoJStreamer streamer(robot, clock, config);
+  robot.servo_duration_nanoseconds = 5000000;
+  ASSERT_TRUE(streamer.reserve(queue_request(), reason));
+  const auto result = streamer.run_reserved(queue_request());
+  EXPECT_FALSE(result.success);
+  EXPECT_EQ(result.samples_sent, 2U);
+  EXPECT_EQ(robot.commands.size(), 1U);
+  EXPECT_EQ(std::count(robot.calls.begin(), robot.calls.end(), "stop"), 1);
+}
+
+TEST(ServoJQueue, PairedPrefixPreservesLogicalIndicesForPipelineTailUpdates)
+{
+  FakeClock clock;
+  QueueModelRobot robot(clock);
+  auto config = robot.config();
+  config.queue.pair_stationary_prefix = true;
+  config.feedback_period_sec = 0;
+  fairino_hardware::ServoJStreamer streamer(robot, clock, config);
+  auto request = queue_request();
+  request.goal_id = "goal";
+  double position = 0;
+  for (size_t sample = 100; sample < 400; ++sample) {
+    position += .02 * std::min({sample - 99, 400 - sample, size_t{5}});
+    std::fill_n(request.joints_deg.begin() + sample*6, 6, position);
+  }
+  std::string reason;
+  ASSERT_TRUE(streamer.reserve(request, reason));
+  auto expected = request.joints_deg;
+  uint64_t revision = 0;
+  const auto result = streamer.run_reserved(request, [&](uint64_t sent, uint64_t, int64_t) {
+      if (revision >= 2 || sent < (revision == 0 ? 32U : 230U)) {return;}
+      const auto previous = revision;
+      const size_t splice = previous == 0 ? 200 : 300;
+      std::vector<double> tail(expected.begin() + splice*6, expected.end());
+      auto unsafe_tail = tail;
+      for (auto & value : unsafe_tail) {value += .05;}
+      EXPECT_FALSE(streamer.replace_tail("goal", previous, splice, unsafe_tail, revision, reason));
+      EXPECT_NE(reason.find("Rounded ServoJ setpoints"), std::string::npos);
+      EXPECT_EQ(revision, previous);
+      for (auto & value : tail) {value += previous == 0 ? .01 : -.005;}
+      ASSERT_TRUE(streamer.replace_tail("goal", previous, splice, tail, revision, reason)) << reason;
+      EXPECT_EQ(revision, previous + 1);
+      EXPECT_FALSE(streamer.replace_tail("goal", previous, splice, tail, revision, reason));
+      EXPECT_FALSE(streamer.replace_tail("goal", revision, sent, tail, revision, reason));
+      std::copy(tail.begin(), tail.end(), expected.begin() + splice*6);
+    });
+  ASSERT_TRUE(result.success) << result.message;
+  ASSERT_EQ(revision, 2U);
+  ASSERT_EQ(result.samples_sent, 400U);
+  ASSERT_EQ(robot.targets.size(), 367U);
+  for (size_t i = 33; i < robot.targets.size(); ++i) {
+    for (size_t j = 0; j < 6; ++j) {
+      EXPECT_DOUBLE_EQ(robot.targets[i][j], expected[(i+33)*6+j]);
+    }
+  }
+  EXPECT_EQ(robot.execution_end, robot.origin + 400 * 6006000LL);
+  EXPECT_EQ(std::count(robot.calls.begin(), robot.calls.end(), "start:1"), 1);
+  EXPECT_EQ(std::count(robot.calls.begin(), robot.calls.end(), "end:1"), 1);
+}
+
 TEST(ServoJQueue, RejectsUnvalidatedConfigurationPrefixAndTail)
 {
   FakeClock clock;
@@ -1145,7 +1464,7 @@ TEST(ServoJQueue, RejectsUnvalidatedConfigurationPrefixAndTail)
   request = queue_request();
   ASSERT_TRUE(streamer.reserve(request, reason));
   uint64_t revision = 0;
-  EXPECT_FALSE(streamer.replace_tail("goal", 0, 200, {0, 0, 0, 0, 0, 0}, revision, reason));
+  EXPECT_FALSE(streamer.replace_tail("goal", 0, 50, {0, 0, 0, 0, 0, 0}, revision, reason));
   streamer.request_cancel();
   EXPECT_TRUE(streamer.run_reserved(request).cancelled);
   EXPECT_TRUE(robot.calls.empty());

@@ -28,6 +28,7 @@
 #include "fairino_hardware/servo_j_streamer.hpp"
 #include "fairino_hardware/servo_j_action_feedback.hpp"
 #include "fairino_hardware/controller_state_progress.hpp"
+#include "fairino_hardware/regulated_queue_feedback.hpp"
 #include "fairino_hardware/servo_j_diagnostics.hpp"
 
 using remote_cmd_server_srv_msg = fairino_msgs::srv::RemoteCmdInterface;
@@ -335,6 +336,9 @@ private:
     fairino_hardware::ServoJFeedbackPublisher _stream_feedback_publisher;
     fairino_hardware::ServoJActionFeedbackPublisher::SharedPtr _stream_feedback_messages;
     fairino_hardware::ControllerStateProgress _controller_state_progress;
+    fairino_hardware::RegulatedQueueFeedback _regulated_feedback;
+    bool _regulated_queue{false};
+    int64_t _last_state_publish_mono_ns{0};
     std::string _servo_trace_directory;
     std::unique_ptr<fairino_hardware::BoundedJsonlFile> _servo_trace_states;
     std::unique_ptr<fairino_hardware::BoundedJsonlFile> _servo_trace_events;

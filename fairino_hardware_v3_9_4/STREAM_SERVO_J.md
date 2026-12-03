@@ -33,6 +33,7 @@ Configuration parameters and defaults:
 - `servo_j.minimum_period_sec`: `0.001`
 - `servo_j.maximum_period_sec`: `0.016`
 - `servo_j.maximum_joint_step_deg`: `1.0`
+- `servo_j.maximum_joint_acceleration_deg_s2`: `720.0` (startup-only rounded-command limit for scheduled 6 ms streams)
 - `servo_j.deadline_tolerance_sec`: `0.00025`
 - `servo_j.maximum_lateness_sec`: `0.008` (`0.0` falls back to one requested period)
 - `servo_j.feedback_period_sec`: `0.05`
@@ -371,7 +372,8 @@ qualification before deployment. No firmware or runtime image is changed here.
 constructors leave it disabled and there is no production ROS parameter to enable
 it. The experimental stream requires a 6.006 ms request period, explicit 6 ms SDK
 duration, and a fixed prefix of identical starting-pose samples (100 by default).
-Tail replacement is rejected in this mode. The caller remains responsible for
+Future-tail replacement retains the normal identity, revision and committed-sample guards.
+It cannot alter the stationary prefix. The caller remains responsible for
 validating that starting pose, workspace, motion limits and physical readiness.
 
 The callback supplies a coherent raw-reception snapshot: queue length, monotonic
@@ -389,6 +391,28 @@ unchanged. Readiness is required before leaving the stationary prefix. Deadline
 lateness reaching the selected interval aborts instead of catching up a missed
 sample interval. This is bounded replenishment, not physical motion retiming.
 
+For the scheduled 100-sample / 6 ms profile, the native driver enables
+`pair_stationary_prefix`. The first 66 identical logical samples are represented
+by 33 commands with SDK duration 12 ms, sent every 8.008 ms. The remaining 34
+stationary samples use the ordinary 6 ms duration and 6.006 ms cadence before
+movement. This removes the initial 250 Hz request burst without extending the
+600 ms nominal stationary hold. Moving targets, their timestamps, the 61 ms
+schedule advance, the 20-command queue target, and the 32-command ceiling remain
+unchanged. The prefix keeps the original 4 ms fatal-lateness limit; the reply and
+feedback-age guards remain 50 ms.
+
+Action progress and tail-replacement indices count **logical samples**. A paired
+hold therefore commits two identical samples and advances the SDK command ID once.
+UDP diagnostics count actual requests, and each sample trace records its actual
+`sdk_cmdt_sec`. The ordinary 5 ms profile and other prefix lengths do not select
+this optimization. Cross-profile commissioning is separate.
+
+The sorting pipeline uses this same action and can revise its future tail during
+the paired prefix or subsequent motion. Revisions protect already committed
+samples and preserve global logical indices as old history is retired. Returning
+home or unloading within an active chain does not restart ServoJ or insert a
+second prefix; a genuinely new stream retains the original prefix duration.
+
 After the final send, the stream retains ownership and checks feedback every
 2 ms until two distinct zero-queue frames arrive newer than that send. Drain has
 a one-second limit, and cancellation/fault/staleness still stops and ends the
@@ -396,7 +420,7 @@ session. The action succeeds only after drain and ServoMoveEnd; the external
 runner must additionally confirm the physical endpoint. Queue zero alone does
 not establish that the measured joint position has settled.
 
-All prefix samples count toward action results and command IDs. Trace rows add
+All prefix samples count toward action results; SDK command IDs count wire requests. Trace rows add
 the control phase (1 prefill, 2 regulation), queue snapshot/age and chosen interval;
 the result records priming and drain observations. The fake-clock FIFO tests
 exercise both consumption-rate directions, bad/stale feedback, prefill failure,

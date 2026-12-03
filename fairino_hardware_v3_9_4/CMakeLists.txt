@@ -61,9 +61,9 @@ target_include_directories(fairino_hardware PUBLIC
 # target_link_libraries(fairino_hardware ${CMAKE_CURRENT_SOURCE_DIR}/libfairino/lib/libfairino.so.2.3.0)
 
 # 链接库时添加rpath参数
-target_link_libraries(ros2_cmd_server "-Wl,-rpath,$ORIGIN" ${CMAKE_CURRENT_SOURCE_DIR}/libfairino/lib/libfairino.so.2.4.1)
+target_link_libraries(ros2_cmd_server "-Wl,-rpath,$ORIGIN" ${CMAKE_CURRENT_SOURCE_DIR}/libfairino/lib/libfairino.so)
 target_link_libraries(ros2_cmd_server servo_j_streamer)
-target_link_libraries(fairino_hardware "-Wl,-rpath,$ORIGIN" ${CMAKE_CURRENT_SOURCE_DIR}/libfairino/lib/libfairino.so.2.4.1)
+target_link_libraries(fairino_hardware "-Wl,-rpath,$ORIGIN" ${CMAKE_CURRENT_SOURCE_DIR}/libfairino/lib/libfairino.so)
 
 #add dependencies
 ament_target_dependencies(ros2_cmd_server rclcpp rclcpp_action fairino_msgs)
@@ -109,7 +109,7 @@ install(TARGETS fairino_hardware
 
 # Install vendor SDK next to ros2_cmd_server and fairino_hardware ($ORIGIN)
 install(FILES
-  libfairino/lib/libfairino.so.2.4.1
+  libfairino/lib/libfairino.so
   libfairino/lib/libfairino.so.2
   libfairino/lib/libfairino.so
   DESTINATION lib/${PROJECT_NAME}
@@ -134,17 +134,21 @@ if(BUILD_TESTING)
   ament_add_gmock(test_controller_state_progress test/test_controller_state_progress.cpp)
   target_link_libraries(test_controller_state_progress servo_j_streamer)
 
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/libfairino/lib/libfairino.so.2.3.4")
+    add_compile_definitions(FAIRINO_SDK_234)
+  endif()
   ament_add_gmock(test_servo_start_sdk test/test_servo_start_sdk.cpp test/offline_network_guard.cpp)
   target_include_directories(test_servo_start_sdk PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
   target_link_libraries(test_servo_start_sdk servo_j_streamer
-    ${CMAKE_CURRENT_SOURCE_DIR}/libfairino/lib/libfairino.so.2.4.1 "-Wl,--export-dynamic")
+    ${CMAKE_CURRENT_SOURCE_DIR}/libfairino/lib/libfairino.so "-Wl,--export-dynamic")
 
   ament_add_gmock(test_servo_j_sdk test/test_servo_j_sdk.cpp test/offline_network_guard.cpp)
   target_include_directories(test_servo_j_sdk PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
   target_link_libraries(test_servo_j_sdk
-    ${CMAKE_CURRENT_SOURCE_DIR}/libfairino/lib/libfairino.so.2.4.1 "-Wl,--export-dynamic")
+    ${CMAKE_CURRENT_SOURCE_DIR}/libfairino/lib/libfairino.so "-Wl,--export-dynamic")
 
   ament_add_gmock(test_servo_j_streamer test/test_servo_j_streamer.cpp)
+  target_include_directories(test_servo_j_streamer PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/libfairino/include)
   target_link_libraries(test_servo_j_streamer servo_j_streamer)
   ament_add_gmock(test_servo_j_action_feedback test/test_servo_j_action_feedback.cpp TIMEOUT 30)
   find_package(rmw REQUIRED)

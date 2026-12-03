@@ -118,6 +118,7 @@ public:
       const uint64_t previous_unreplied = state_.calls - state_.matched_replies;
       const bool previous_start_unreplied = state_.start_call_ns && !state_.start_reply_ns;
       state_ = Snapshot{};
+      reply_rejected_ = false;
       state_.session = session;
       state_.start_call_ns = event.mono_ns;
       state_.previous_unreplied = previous_unreplied;
@@ -134,6 +135,31 @@ public:
       state_.degraded = true;
     }
     pending = Pending{state_.session, ordinal, event.mono_ns, event.command_id, false};
+  }
+
+  bool healthy(int64_t now) const
+  {
+    constexpr int64_t maximum_reply_age_ns = 50000000;
+    if (!state_.session) {return true;}
+    if (state_.degraded || reply_rejected_ || state_.ambiguous || state_.malformed) {return false;}
+    const auto valid_age = [&](int64_t issued, int64_t reply) {
+        return issued <= now && (reply == 0 ? now - issued : reply - issued) <=
+          maximum_reply_age_ns;
+      };
+    if (!valid_age(state_.start_call_ns, state_.start_reply_ns) ||
+      (state_.end_call_ns && !valid_age(state_.end_call_ns, state_.end_reply_ns)) ||
+      state_.maximum_reply_rtt_ns > maximum_reply_age_ns)
+    {
+      return false;
+    }
+    // Any missing old ordinal is unsafe even if later replies arrived.
+    const auto first = state_.calls > pending_.size() ?
+      state_.calls - pending_.size() + 1 : 1;
+    for (auto ordinal = first; ordinal <= state_.calls; ++ordinal) {
+      const auto & pending = pending_[ordinal % pending_.size()];
+      if (!pending.replied && !valid_age(pending.mono_ns, 0)) {return false;}
+    }
+    return true;
   }
 
   void degrade() {state_.degraded = true;}
@@ -224,6 +250,9 @@ public:
       ++state_.unmatched;
       record.match = state_.degraded ? "mapping_degraded" : "unmatched";
     }
+    if (record.call_ns && (event.retained_length != 1 || event.content[0] != '1')) {
+      reply_rejected_ = true;
+    }
     history_[history_count_++ % history_.size()] = record;
   }
 
@@ -301,6 +330,7 @@ private:
     const char * match{"unmatched"};
   };
   Snapshot state_{};
+  bool reply_rejected_{false};
   std::array<Pending, 4096> pending_{};
   std::array<Record, 8192> history_{};
   uint64_t history_count_{0};
@@ -364,6 +394,14 @@ public:
     std::lock_guard<std::mutex> lock(mutex_);
     drain();
     tracker_.write_history(out);
+  }
+
+  bool stream_healthy()
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!enabled()) {return false;}
+    drain();
+    return tracker_.healthy(now_ns());
   }
 
   static int64_t now_ns() noexcept
