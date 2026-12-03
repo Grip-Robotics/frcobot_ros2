@@ -6,6 +6,7 @@
 #include "rclcpp_action/rclcpp_action.hpp"
 #include "rclcpp/service.hpp"
 #include "fairino_msgs/action/stream_servo_j.hpp"
+#include "fairino_msgs/srv/replace_servo_j_tail.hpp"
 #include "fairino_msgs/srv/remote_script_content.hpp"
 #include "fairino_msgs/srv/remote_cmd_interface.hpp"
 #include "fairino_msgs/msg/robot_nonrt_state.hpp"
@@ -25,6 +26,10 @@
 #include <thread>
 #include "semaphore.h"
 #include "fairino_hardware/servo_j_streamer.hpp"
+#include "fairino_hardware/servo_j_action_feedback.hpp"
+#include "fairino_hardware/controller_state_progress.hpp"
+#include "fairino_hardware/regulated_queue_feedback.hpp"
+#include "fairino_hardware/servo_j_diagnostics.hpp"
 
 using remote_cmd_server_srv_msg = fairino_msgs::srv::RemoteCmdInterface;
 using remote_script_srv_msg = fairino_msgs::srv::RemoteScriptContent;
@@ -40,7 +45,8 @@ class FairinoServoJRobot;
 
 class robot_command_thread:public rclcpp::Node{
 public:
-    robot_command_thread(const std::string node_name);
+    robot_command_thread(const std::string node_name,
+      fairino_hardware::ServoJQueueConfig queue = {});
     ~robot_command_thread();
     
     //点位信息设置类
@@ -275,6 +281,7 @@ private:
     void _state_recv_callback();
 
     rclcpp_action::Server<stream_servo_j_action>::SharedPtr _stream_servo_j_server;
+    rclcpp::Service<fairino_msgs::srv::ReplaceServoJTail>::SharedPtr _replace_tail_service;
     std::mutex _stream_goal_mutex;
     std::weak_ptr<stream_servo_j_goal_handle> _active_stream_goal;
     rclcpp_action::GoalResponse _handle_stream_goal(
@@ -320,11 +327,31 @@ private:
     //用于接受用户发送过来的脚本service
     rclcpp::Service<fairino_msgs::srv::RemoteScriptContent>::SharedPtr _recv_ros_script_server;
     std::mutex _motion_mutex;
+    fairino_hardware::ServoStartSettings _servo_start_settings;
     std::mutex _sdk_mutex;
     std::unique_ptr<FairinoServoJRobot> _servo_j_robot;
     fairino_hardware::SystemMonotonicClock _monotonic_clock;
     std::unique_ptr<fairino_hardware::ServoJStreamer> _servo_j_streamer;
     std::thread _stream_worker;
+    fairino_hardware::ServoJFeedbackPublisher _stream_feedback_publisher;
+    fairino_hardware::ServoJActionFeedbackPublisher::SharedPtr _stream_feedback_messages;
+    fairino_hardware::ControllerStateProgress _controller_state_progress;
+    fairino_hardware::RegulatedQueueFeedback _regulated_feedback;
+    bool _regulated_queue{false};
+    int64_t _last_state_publish_mono_ns{0};
+    std::string _servo_trace_directory;
+    std::unique_ptr<fairino_hardware::BoundedJsonlFile> _servo_trace_states;
+    std::unique_ptr<fairino_hardware::BoundedJsonlFile> _servo_trace_events;
+    unsigned int _servo_trace_fault_slot = 0;
+    bool _servo_trace_have_state = false;
+    uint64_t _servo_trace_controller_tick = 0;
+    uint8_t _servo_trace_frame = 0;
+    int64_t _servo_trace_last_change_ns = 0;
+    void _trace_controller_state(const ROBOT_STATE_PKG & state, int sdk_error,
+      int64_t read_ros_ns, int64_t read_mono_ns, bool read_skipped = false,
+      bool state_published = true);
+    void _trace_stream_result(const fairino_hardware::ServoJStreamRequest & request,
+      const fairino_hardware::ServoJStreamMetrics & metrics);
     int _servo_j_realtime_priority = 0;
     int _robot_install;//机械臂安装方式
     std::vector<JointPos> _cmd_jnt_pos_list;//存储关节数据点

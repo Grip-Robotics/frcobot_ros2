@@ -4,6 +4,8 @@ float64[] joints_deg
 float64 period_sec
 # FAIRINO communication type. Buffered streaming currently supports UDP (1) only.
 uint8 communication_type
+# Shared host CLOCK_MONOTONIC deadline. Zero selects the ordinary stream.
+int64 first_send_deadline_mono_ns
 ---
 bool success
 string message
@@ -17,3 +19,7 @@ bool cancelled
 ---
 uint64 samples_sent
 uint64 last_command_id
+
+# ROS time immediately after the first successful ServoJ send; constant per goal.
+# Zero until a sample has been sent. Repeated in every feedback message.
+builtin_interfaces/Time stream_start

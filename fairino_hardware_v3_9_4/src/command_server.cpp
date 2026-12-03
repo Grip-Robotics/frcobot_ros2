@@ -1,4 +1,5 @@
 #include "fairino_hardware/command_server.hpp"
+#include "fairino_hardware/servo_j_udp_diagnostics.hpp"
 #include <sys/types.h>
 #include <sys/socket.h>
 #include "fairino_hardware/version_control.h"
@@ -16,16 +17,51 @@ std::atomic_bool _reconnect_flag;
 std::atomic<int> mainerrcode;
 std::atomic<int> suberrcode;
 
+namespace
+{
+fairino_hardware::ServoUdpDiagnostics & process_udp_diagnostics()
+{
+    // The SDK callback has no context pointer and its receiver thread is
+    // detached. Keep the disabled mailbox alive through process termination.
+    static auto * mailbox = new fairino_hardware::ServoUdpDiagnostics;
+    return *mailbox;
+}
+
+void record_udp_reply(int source, int counter, int command, int length, std::string content)
+{
+    process_udp_diagnostics().receive(source, counter, command, length, content,
+        fairino_hardware::ServoUdpDiagnostics::now_ns());
+}
+}  // namespace
+
 class FairinoServoJRobot : public fairino_hardware::ServoJRobot
 {
 public:
-    FairinoServoJRobot(FRRobot & robot, std::mutex & sdk_mutex)
-      : robot_(robot), sdk_mutex_(sdk_mutex) {}
+    FairinoServoJRobot(FRRobot & robot, std::mutex & sdk_mutex, bool trace_enabled)
+      : robot_(robot), sdk_mutex_(sdk_mutex)
+    {
+        if (trace_enabled) {
+            udp_ = &process_udp_diagnostics();
+            if (udp_->enable_once()) {
+                callback_registration_error_ = robot_.SetCmdRpyCallback(record_udp_reply);
+                if (callback_registration_error_ != 0) {udp_->disable();}
+            } else {callback_registration_error_ = -1;}
+        }
+    }
 
-    int servo_move_start(int communication_type) override
+    int servo_move_start(int communication_type,
+      const fairino_hardware::ServoStartSettings & settings) override
     {
         std::lock_guard<std::mutex> lock(sdk_mutex_);
-        return robot_.ServoMoveStart(communication_type);
+        if (udp_ && communication_type == 1) {
+            udp_->call(689, -1, fairino_hardware::ServoUdpDiagnostics::now_ns());
+        }
+        const int result = fairino_hardware::start_servo_with_settings(
+            robot_, communication_type, settings);
+        if (udp_ && communication_type == 1 && result != 0) {
+            udp_->failure(689, result, fairino_hardware::ServoUdpDiagnostics::now_ns());
+        }
+        return result;
     }
 
     int servo_j(
@@ -45,10 +81,18 @@ public:
         const auto lock_requested = std::chrono::steady_clock::now();
         std::lock_guard<std::mutex> lock(sdk_mutex_);
         const auto lock_acquired = std::chrono::steady_clock::now();
+        if (udp_ && communication_type == 1) {
+            udp_->call(376, command_id, std::chrono::duration_cast<std::chrono::nanoseconds>(
+                lock_acquired.time_since_epoch()).count());
+        }
         const int result = robot_.ServoJ(
           &joints, &external_axes, 0.0F, 0.0F, period_sec, 0.0F, 0.0F, command_id,
           communication_type);
         const auto call_finished = std::chrono::steady_clock::now();
+        if (udp_ && communication_type == 1 && result != 0) {
+            udp_->failure(376, result, std::chrono::duration_cast<std::chrono::nanoseconds>(
+                call_finished.time_since_epoch()).count());
+        }
         last_timing_.lock_wait_nanoseconds =
           std::chrono::duration_cast<std::chrono::nanoseconds>(
             lock_acquired - lock_requested).count();
@@ -73,13 +117,41 @@ public:
     int servo_move_end(int communication_type) override
     {
         std::lock_guard<std::mutex> lock(sdk_mutex_);
-        return robot_.ServoMoveEnd(communication_type);
+        if (udp_ && communication_type == 1) {
+            udp_->call(690, -1, fairino_hardware::ServoUdpDiagnostics::now_ns());
+        }
+        const int result = robot_.ServoMoveEnd(communication_type);
+        if (udp_ && communication_type == 1 && result != 0) {
+            udp_->failure(690, result, fairino_hardware::ServoUdpDiagnostics::now_ns());
+        }
+        return result;
+    }
+
+    void write_udp_summary(std::ostream & out) override
+    {
+        if (!udp_) {out << "null"; return;}
+        out << "{\"callback_registration_error\":" << callback_registration_error_ <<
+            ",\"capture\":";
+        udp_->write_summary(out);
+        out << '}';
+    }
+
+    void write_udp_history(std::ostream & out) override
+    {
+        if (udp_) {udp_->write_history(out);}
+    }
+
+    void disable_diagnostics() override
+    {
+        if (udp_) {udp_->disable();}
     }
 
 private:
     FRRobot & robot_;
     std::mutex & sdk_mutex_;
     fairino_hardware::ServoJCallTiming last_timing_{};
+    fairino_hardware::ServoUdpDiagnostics * udp_{nullptr};
+    int callback_registration_error_{0};
 };
 
 #define LOGGER_NAME "fairino_ros2_command_server"
@@ -221,7 +293,8 @@ typedef enum _msg_id{
  * @brief 构造函数，用于初始化参数服务器中的变量，加载SDK库并连接机械臂
  * @param[in] node_name-节点名称，构建ros2 node必须的参数
  */
-robot_command_thread::robot_command_thread(const std::string node_name):rclcpp::Node(node_name,
+robot_command_thread::robot_command_thread(const std::string node_name,
+    fairino_hardware::ServoJQueueConfig queue):rclcpp::Node(node_name,
            rclcpp::NodeOptions().use_intra_process_comms(true)){
     using namespace std::chrono_literals;
 
@@ -275,6 +348,50 @@ robot_command_thread::robot_command_thread(const std::string node_name):rclcpp::
     // deadlines by several milliseconds under load. 0.0 = one requested period.
     this->declare_parameter<double>("servo_j.maximum_lateness_sec", 0.008);
     this->declare_parameter<double>("servo_j.feedback_period_sec", 0.05);
+    rcl_interfaces::msg::ParameterDescriptor cmdt_descriptor;
+    cmdt_descriptor.read_only = true;
+    cmdt_descriptor.description =
+        "Experimental SDK cmdT override in seconds; zero follows the host action period. "
+        "Startup-only, latched for each stream; does not retime samples or feedback.";
+    this->declare_parameter<double>("servo_j.sdk_cmdt_override_sec", 0.0, cmdt_descriptor);
+    rcl_interfaces::msg::ParameterDescriptor servo_start_descriptor;
+    servo_start_descriptor.read_only = true;
+    servo_start_descriptor.description =
+        "ServoMoveStart filter time in milliseconds (SDK 2.4.1 / controller 4.0.1). "
+        "Startup-only; does not change sample timing.";
+    _servo_start_settings.filter_time_ms = this->declare_parameter<int64_t>(
+        "servo_j.filter_time_ms", 0, servo_start_descriptor);
+    servo_start_descriptor.description =
+        "ServoMoveStart position-loop gains in J1..J6 order; -1 uses controller defaults. "
+        "Startup-only; requires controller support for the SDK 2.4.1 interface.";
+    _servo_start_settings.joint_gains = this->declare_parameter<std::vector<double>>(
+        "servo_j.joint_gains", std::vector<double>(6, -1.0), servo_start_descriptor);
+    std::string servo_start_error;
+    if (!_servo_start_settings.validate(servo_start_error)) {
+        throw std::invalid_argument(servo_start_error);
+    }
+    if constexpr (!fairino_hardware::HasServoStartSettings<FRRobot>::value) {
+        if (_servo_start_settings.filter_time_ms != 0 ||
+            std::any_of(_servo_start_settings.joint_gains.begin(),
+                _servo_start_settings.joint_gains.end(), [](double gain) {return gain != -1.0;})) {
+            throw std::invalid_argument("This SDK does not support ServoMoveStart filter/gain settings");
+        }
+    }
+    RCLCPP_INFO(get_logger(),
+        "ServoMoveStart requested settings: filter_time_ms=%ld joint_gains=[%.9g,%.9g,%.9g,%.9g,%.9g,%.9g]",
+        _servo_start_settings.filter_time_ms,
+        _servo_start_settings.joint_gains[0], _servo_start_settings.joint_gains[1],
+        _servo_start_settings.joint_gains[2], _servo_start_settings.joint_gains[3],
+        _servo_start_settings.joint_gains[4], _servo_start_settings.joint_gains[5]);
+    this->declare_parameter<std::string>("servo_j.trace_directory", "");
+    this->declare_parameter<int>("servo_j.trace_samples", 8192);
+    rcl_interfaces::msg::ParameterDescriptor trace_success_descriptor;
+    trace_success_descriptor.read_only = true;
+    trace_success_descriptor.description =
+        "Save bounded per-sample traces for successful streams as well as failures. "
+        "Diagnostic use only; file writing happens after streaming completes.";
+    this->declare_parameter<bool>(
+        "servo_j.trace_successful_streams", false, trace_success_descriptor);
     // 0 keeps the stream worker on the default best-effort policy. A positive
     // value requests that SCHED_FIFO priority for the worker instead.
     this->declare_parameter<int>("servo_j.realtime_priority", 0);
@@ -331,6 +448,20 @@ robot_command_thread::robot_command_thread(const std::string node_name):rclcpp::
     }
 
     fairino_hardware::ServoJStreamerConfig stream_config;
+    rcl_interfaces::msg::ParameterDescriptor queue_descriptor;
+    queue_descriptor.read_only = true;
+    stream_config.maximum_joint_acceleration_deg_s2 = this->declare_parameter<double>(
+        "servo_j.maximum_joint_acceleration_deg_s2", 720.0, queue_descriptor);
+    _regulated_queue = this->declare_parameter<bool>(
+        "servo_j.scheduled_queue", false, queue_descriptor);
+    if (_regulated_queue) {
+        if (queue.enabled) {throw std::logic_error("Queue feedback configured twice");}
+        queue.enabled = true;
+        queue.pair_stationary_prefix = true;
+        queue.read = [this](auto & snapshot) {return _regulated_feedback.read(snapshot);};
+    }
+    stream_config.queue = std::move(queue);
+    stream_config.servo_start = _servo_start_settings;
     stream_config.minimum_period_sec = this->get_parameter("servo_j.minimum_period_sec").as_double();
     stream_config.maximum_period_sec = this->get_parameter("servo_j.maximum_period_sec").as_double();
     stream_config.maximum_joint_step_deg =
@@ -341,6 +472,46 @@ robot_command_thread::robot_command_thread(const std::string node_name):rclcpp::
         this->get_parameter("servo_j.maximum_lateness_sec").as_double();
     stream_config.feedback_period_sec =
         this->get_parameter("servo_j.feedback_period_sec").as_double();
+    stream_config.sdk_cmdt_override_sec =
+        this->get_parameter("servo_j.sdk_cmdt_override_sec").as_double();
+    if (stream_config.sdk_cmdt_override_sec != 0.0) {
+        RCLCPP_WARN(get_logger(),
+            "Experimental ServoJ SDK cmdT override %.9g s; host action period remains independent",
+            stream_config.sdk_cmdt_override_sec);
+    }
+    if (_regulated_queue) {
+        if (std::abs(stream_config.sdk_cmdt_override_sec -
+            fairino_hardware::kRegulatedServoJFiveSdkSec) <= 1e-12)
+        {
+            stream_config.queue.prefix_samples = fairino_hardware::kRegulatedServoJFivePrefixSamples;
+        } else if (std::abs(stream_config.sdk_cmdt_override_sec - 0.006) > 1e-12) {
+            throw std::logic_error("Scheduled ServoJ requires SDK duration 0.005 or 0.006 s");
+        }
+    }
+    const auto trace_base = this->get_parameter("servo_j.trace_directory").as_string();
+    if (!trace_base.empty()) {
+        // Each namespace owns its files when drivers share a host mount.
+        std::string trace_namespace = get_namespace();
+        for (char & ch : trace_namespace) {
+            if (!(std::isalnum(static_cast<unsigned char>(ch)) || ch == '_')) {ch = '_';}
+        }
+        _servo_trace_directory = (std::filesystem::path(trace_base) / trace_namespace).string();
+        std::error_code error;
+        std::filesystem::create_directories(_servo_trace_directory, error);
+        if (error) {
+            RCLCPP_WARN(get_logger(), "ServoJ trace disabled: %s", error.message().c_str());
+            _servo_trace_directory.clear();
+        } else {
+            stream_config.trace_capacity = static_cast<size_t>(std::clamp<int64_t>(
+                this->get_parameter("servo_j.trace_samples").as_int(), 1, 32768));
+            _servo_trace_states = std::make_unique<fairino_hardware::BoundedJsonlFile>(
+                _servo_trace_directory + "/controller-state.jsonl");
+            _servo_trace_events = std::make_unique<fairino_hardware::BoundedJsonlFile>(
+                _servo_trace_directory + "/stream-events.jsonl", 1024 * 1024);
+            RCLCPP_INFO(get_logger(), "ServoJ trace enabled: %s (%zu samples)",
+                _servo_trace_directory.c_str(), stream_config.trace_capacity);
+        }
+    }
     const int64_t requested_priority =
         this->get_parameter("servo_j.realtime_priority").as_int();
     const int64_t maximum_priority = sched_get_priority_max(SCHED_FIFO);
@@ -352,7 +523,8 @@ robot_command_thread::robot_command_thread(const std::string node_name):rclcpp::
             "servo_j.realtime_priority %ld is outside [0, %ld]; using %d",
             requested_priority, maximum_priority, _servo_j_realtime_priority);
     }
-    _servo_j_robot = std::make_unique<FairinoServoJRobot>(*_ptr_robot, _sdk_mutex);
+    _servo_j_robot = std::make_unique<FairinoServoJRobot>(
+        *_ptr_robot, _sdk_mutex, _regulated_queue || !_servo_trace_directory.empty());
     _servo_j_streamer = std::make_unique<fairino_hardware::ServoJStreamer>(
         *_servo_j_robot, _monotonic_clock, stream_config);
 
@@ -368,10 +540,22 @@ robot_command_thread::robot_command_thread(const std::string node_name):rclcpp::
           &robot_command_thread::_handle_stream_accepted, this, std::placeholders::_1),
         rcl_action_server_get_default_options(),
         _action_callback_group);
+    _stream_feedback_messages = fairino_hardware::create_servo_j_action_feedback_publisher(
+        *this, STREAM_SERVO_J_ACTION_NAME);
+
+    _replace_tail_service = create_service<fairino_msgs::srv::ReplaceServoJTail>(
+      "replace_servo_j_tail", [this](
+        const std::shared_ptr<fairino_msgs::srv::ReplaceServoJTail::Request> request,
+        std::shared_ptr<fairino_msgs::srv::ReplaceServoJTail::Response> response) {
+        response->success = _servo_j_streamer->replace_tail(request->goal_id,
+          request->expected_revision, request->start_sample, request->joints_deg,
+          response->revision, response->message);
+      }, rmw_qos_profile_services_default, _action_callback_group);
 
     _state_publisher = this->create_publisher<robot_feedback_msg>("nonrt_state_data", 1);
     _state_timer = this->create_wall_timer(
-        50ms, std::bind(&robot_command_thread::_state_recv_callback, this),
+        _regulated_queue ? 5ms : 50ms,
+        std::bind(&robot_command_thread::_state_recv_callback, this),
         _state_callback_group);
     RCLCPP_INFO(rclcpp::get_logger(LOGGER_NAME),msgout[msg_id(connect_success)]);
     /*********************************************************************************************/
@@ -392,8 +576,12 @@ robot_command_thread::~robot_command_thread()
     if (_stream_worker.joinable()) {
         _stream_worker.join();
     }
+    _stream_feedback_publisher.shutdown();
+    if (_servo_j_robot) {_servo_j_robot->disable_diagnostics();}
     if (_ptr_robot) {
         std::lock_guard<std::mutex> lock(_sdk_mutex);
+        // A reconnect loop can otherwise outlive CloseRPC and the SDK object.
+        _ptr_robot->SetReConnectParam(false,86400000,500);
         _ptr_robot->CloseRPC();
         _ptr_robot.reset();
     }
@@ -406,6 +594,7 @@ fairino_hardware::ServoJStreamRequest robot_command_thread::_make_stream_request
     request.joints_deg = goal.joints_deg;
     request.period_sec = goal.period_sec;
     request.communication_type = goal.communication_type;
+    request.first_send_deadline_mono_ns = goal.first_send_deadline_mono_ns;
     return request;
 }
 
@@ -420,9 +609,20 @@ rclcpp_action::GoalResponse robot_command_thread::_handle_stream_goal(
         RCLCPP_WARN(get_logger(), "Rejecting StreamServoJ goal: a legacy ServoJ session is active");
         return rclcpp_action::GoalResponse::REJECT;
     }
-    if (!_servo_j_streamer->reserve(_make_stream_request(*goal), reason)) {
+    auto request = _make_stream_request(*goal);
+    request.goal_id = rclcpp_action::to_string(uuid);
+    if (_regulated_queue != (request.first_send_deadline_mono_ns > 0)) {
+        RCLCPP_ERROR(get_logger(), "ServoJ goal and driver disagree on scheduled-queue mode");
+        return rclcpp_action::GoalResponse::REJECT;
+    }
+    if (!_servo_j_streamer->reserve(request, reason)) {
         RCLCPP_WARN(get_logger(), "Rejecting StreamServoJ goal: %s", reason.c_str());
         return rclcpp_action::GoalResponse::REJECT;
+    }
+    if (_regulated_queue) {
+        std::array<double, 6> start;
+        std::copy_n(request.joints_deg.begin(), start.size(), start.begin());
+        _regulated_feedback.arm(start, request.first_send_deadline_mono_ns);
     }
     return rclcpp_action::GoalResponse::ACCEPT_AND_EXECUTE;
 }
@@ -488,16 +688,41 @@ void robot_command_thread::_apply_stream_thread_scheduling()
 void robot_command_thread::_execute_stream(
         const std::shared_ptr<stream_servo_j_goal_handle> goal_handle)
 {
+    auto request = _make_stream_request(*goal_handle->get_goal());
+    request.goal_id = rclcpp_action::to_string(goal_handle->get_goal_id());
+    auto feedback_session = _stream_feedback_publisher.start(
+        fairino_hardware::servo_j_action_feedback_callback(
+            _stream_feedback_messages, goal_handle->get_goal_id()));
+    if (_regulated_queue) {
+        // Initial bootstrap RPCs can delay the SDK reader. Let new stationary
+        // feedback arrive before entering the RT streamer, without moving the
+        // planned send deadline or extending the streamer's freshness limit.
+        const auto now = _monotonic_clock.now_nanoseconds();
+        const auto admission_deadline = std::min<int64_t>(
+            now + 120000000, request.first_send_deadline_mono_ns - 20000000);
+        fairino_hardware::ServoJQueueSnapshot feedback;
+        for (auto wake = now; wake > 0 && wake < admission_deadline &&
+            !_regulated_feedback.read(feedback); wake = _monotonic_clock.now_nanoseconds())
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+    }
     _apply_stream_thread_scheduling();
-    const auto request = _make_stream_request(*goal_handle->get_goal());
-    const auto metrics = _servo_j_streamer->run_reserved(
+    auto metrics = _servo_j_streamer->run_reserved(
         request,
-        [goal_handle](uint64_t samples_sent, uint64_t last_command_id) {
-            auto feedback = std::make_shared<stream_servo_j_action::Feedback>();
-            feedback->samples_sent = samples_sent;
-            feedback->last_command_id = last_command_id;
-            goal_handle->publish_feedback(feedback);
-        });
+        [session = feedback_session.get()](uint64_t sent, uint64_t command, int64_t start) {
+            session->offer(sent, command, start);
+        },
+        [this]() {return this->now().nanoseconds();});
+    if (_regulated_queue) {
+        const auto fault = _regulated_feedback.fault();
+        using Feedback = fairino_hardware::RegulatedQueueFeedback;
+        if (!metrics.success && fault != Feedback::Fault::None) {
+            metrics.message += ": " + _regulated_feedback.describe_latched_fault();
+        }
+        _regulated_feedback.disarm(request.first_send_deadline_mono_ns);
+    }
+    metrics.feedback_publication = feedback_session->close();
 
     auto result = std::make_shared<stream_servo_j_action::Result>();
     result->success = metrics.success;
@@ -536,6 +761,39 @@ void robot_command_thread::_execute_stream(
         if (_active_stream_goal.lock() == goal_handle) {
             _active_stream_goal.reset();
         }
+    }
+    _trace_stream_result(request, metrics);
+}
+
+void robot_command_thread::_trace_stream_result(
+    const fairino_hardware::ServoJStreamRequest & request,
+    const fairino_hardware::ServoJStreamMetrics & metrics)
+{
+    if (!_servo_trace_events) {return;}
+    // Called after terminal feedback; never performs I/O during ServoJ.
+    try {
+        std::ostringstream summary;
+        _servo_j_streamer->write_trace(summary, request, metrics, false);
+        auto row = summary.str();
+        if (!row.empty() && row.back() == '\n') {row.pop_back();}
+        _servo_trace_events->append(row);
+        const bool completed = metrics.success && !metrics.cancelled;
+        if (completed && !this->get_parameter("servo_j.trace_successful_streams").as_bool()) {
+            return;
+        }
+        // Retain every trace in the five-goal start/stop repeatability test.
+        const auto path = _servo_trace_directory +
+            (completed ? "/stream-success-" : "/stream-fault-") +
+            std::to_string(_servo_trace_fault_slot++ % 5) + ".jsonl";
+        std::ofstream out(path + ".tmp", std::ios::trunc);
+        _servo_j_streamer->write_trace(out, request, metrics);
+        out.close();
+        if (!out) {throw std::runtime_error("trace write failed");}
+        std::filesystem::rename(path + ".tmp", path);
+        RCLCPP_INFO(get_logger(), "ServoJ sample trace saved: %s (goal=%s)",
+            path.c_str(), request.goal_id.c_str());
+    } catch (const std::exception & error) {
+        RCLCPP_WARN(get_logger(), "ServoJ trace unavailable: %s", error.what());
     }
 }
 
@@ -711,9 +969,41 @@ void robot_command_thread::_state_recv_callback(){
         // instead of silencing state for the whole trajectory.
         std::unique_lock<std::mutex> sdk_lock(_sdk_mutex, std::try_to_lock);
         if (!sdk_lock.owns_lock()) {
+            _trace_controller_state(ctrl_state, -1, now().nanoseconds(),
+                _monotonic_clock.now_nanoseconds(), true, false);
             return;
         }
         res = _ptr_robot->GetRobotRealTimeState(&ctrl_state);
+    }
+    const auto read_ros_ns = now().nanoseconds();
+    const auto read_mono_ns = _monotonic_clock.now_nanoseconds();
+    if (_regulated_queue) {
+        if (res == 0 && !fairino_hardware::valid_native_state_snapshot(ctrl_state)) {
+            _trace_controller_state(ctrl_state, res, read_ros_ns, read_mono_ns, false, false);
+            RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 1000,
+                "Discarding invalid native feedback frame; last valid feedback retains its original age");
+            return;
+        }
+        const auto previous_fault = _regulated_feedback.fault();
+        if (res == 0 && process_udp_diagnostics().stream_healthy()) {
+            _regulated_feedback.observe(ctrl_state, read_mono_ns, read_ros_ns);
+        }
+        else {
+            using Fault = fairino_hardware::RegulatedQueueFeedback::Fault;
+            _regulated_feedback.invalidate(res == 0 ? Fault::Reply : Fault::SdkRead);
+        }
+        if (read_mono_ns - _last_state_publish_mono_ns < 47500000LL) {
+            if (previous_fault == fairino_hardware::RegulatedQueueFeedback::Fault::None &&
+                _regulated_feedback.fault() != previous_fault) {
+                _trace_controller_state(ctrl_state, res, read_ros_ns, read_mono_ns, false, false);
+            }
+            return;
+        }
+        _last_state_publish_mono_ns = read_mono_ns;
+    }
+    if (res == 0 && !_controller_state_progress.observe(ctrl_state)) {
+        _trace_controller_state(ctrl_state, res, read_ros_ns, read_mono_ns, false, false);
+        return;
     }
     if (res == 0) {
         mainerrcode = ctrl_state.main_code;
@@ -868,6 +1158,95 @@ void robot_command_thread::_state_recv_callback(){
         msg.reconnect_flag = 1;
     }
     _state_publisher->publish(msg);
+    _trace_controller_state(ctrl_state, res, read_ros_ns, read_mono_ns);
+}
+
+void robot_command_thread::_trace_controller_state(const ROBOT_STATE_PKG & state, int sdk_error,
+    int64_t read_ros_ns, int64_t read_mono_ns, bool read_skipped, bool state_published)
+{
+    if (!_servo_trace_states) {return;}
+    try {
+        std::ostringstream row;
+        row << std::setprecision(17) << "{\"event\":\"controller_state\",\"schema\":1,\"read_ros_ns\":" <<
+            read_ros_ns << ",\"read_mono_ns\":" << read_mono_ns <<
+            ",\"sdk_error\":" << sdk_error <<
+            ",\"sdk_read_skipped\":" << (read_skipped ? "true" : "false") <<
+            ",\"state_published\":" << (state_published ? "true" : "false") <<
+            ",\"frame_head\":" << state.frame_head;
+        if (sdk_error == 0) {
+            if (_regulated_queue) {
+                const bool valid = fairino_hardware::valid_native_state_snapshot(state);
+                row << ",\"native_snapshot_valid\":" << (valid ? "true" : "false") <<
+                    ",\"data_len\":" << state.data_len << ",\"check_sum\":" << state.check_sum;
+                if (!valid || std::any_of(std::begin(state.actual_qd), std::end(state.actual_qd),
+                    [](double speed) {return !std::isfinite(speed) || std::abs(speed) > 210.0;})) {
+                    row << ",\"raw_frame_hex\":\"";
+                    const auto * bytes = reinterpret_cast<const uint8_t *>(&state);
+                    for (size_t i = 0; i < sizeof(state); ++i) {
+                        row << "0123456789abcdef"[bytes[i] >> 4] << "0123456789abcdef"[bytes[i] & 15];
+                    }
+                    row << '"';
+                }
+            }
+            const auto & time = state.robotTime;
+            // An identity key, not an epoch conversion or clock-sync assertion.
+            const uint64_t tick = (((((static_cast<uint64_t>(time.year) * 13 + time.mouth) *
+                32 + time.day) * 24 + time.hour) * 60 + time.minute) * 60 + time.second) *
+                1000 + time.millisecond;
+            if (!_servo_trace_have_state || tick != _servo_trace_controller_tick ||
+                state.frame_cnt != _servo_trace_frame) {
+                _servo_trace_last_change_ns = read_mono_ns;
+            }
+            _servo_trace_have_state = true;
+            _servo_trace_controller_tick = tick;
+            _servo_trace_frame = state.frame_cnt;
+            row << ",\"controller_time\":[" << time.year << ',' << static_cast<int>(time.mouth) <<
+                ',' << static_cast<int>(time.day) << ',' << static_cast<int>(time.hour) <<
+                ',' << static_cast<int>(time.minute) << ',' << static_cast<int>(time.second) <<
+                ',' << time.millisecond << ']' <<
+                ",\"frame_cnt\":" << static_cast<int>(state.frame_cnt) <<
+                ",\"servo_j_cmd_num\":" << state.servoJCmdNum <<
+                ",\"mc_queue_len\":" << state.mc_queue_len <<
+                ",\"trajectory_pnum\":" << state.trajectory_pnum <<
+                ",\"main_error\":" << state.main_code << ",\"sub_error\":" << state.sub_code <<
+                ",\"robot_mode\":" << static_cast<int>(state.robot_mode) <<
+                ",\"robot_state\":" << static_cast<int>(state.robot_state) <<
+                ",\"motion_done\":" << state.motion_done <<
+                ",\"emg\":" << static_cast<int>(state.EmergencyStop) <<
+                ",\"collision\":" << static_cast<int>(state.collisionState) <<
+                ",\"safety_stop0\":" << static_cast<int>(state.safety_stop0_state) <<
+                ",\"safety_stop1\":" << static_cast<int>(state.safety_stop1_state) <<
+                ",\"queued_target_deg\":";
+            fairino_hardware::json_six(row, state.lastServoTarget);
+            row << ",\"actual_q_deg\":";
+            fairino_hardware::json_six(row, state.jt_cur_pos);
+            row << ",\"actual_qd_deg_s\":";
+            fairino_hardware::json_six(row, state.actual_qd);
+            row << ",\"actual_qdd_deg_s2\":";
+            fairino_hardware::json_six(row, state.actual_qdd);
+            row << ",\"actual_torque_nm\":";
+            fairino_hardware::json_six(row, state.jt_cur_tor);
+            row << ",\"target_torque_nm\":";
+            fairino_hardware::json_six(row, state.jt_tgt_tor);
+            row << ",\"driver_torque_nm\":";
+            fairino_hardware::json_six(row, state.jointDriverTorque);
+            // This SDK exposes no joint target velocity or saturation flag.
+            row << ",\"target_joint_velocity_available\":false,\"saturation_available\":false";
+        }
+        row << ",\"observed_sample_unchanged_ns\":";
+        if (_servo_trace_have_state) {row << read_mono_ns - _servo_trace_last_change_ns;}
+        else {row << "null";}
+        row << ",\"udp_replies\":";
+        if (_servo_j_robot) {_servo_j_robot->write_udp_summary(row);} else {row << "null";}
+        row << '}';
+        if (!_servo_trace_states->append(row.str())) {
+            RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000,
+                "ServoJ controller trace write failed");
+        }
+    } catch (const std::exception & error) {
+        RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000,
+            "ServoJ controller trace unavailable: %s", error.what());
+    }
 }
 
 
@@ -2236,9 +2615,15 @@ std::string robot_command_thread::Circle(std::string para){
 std::string robot_command_thread::ServoMoveStart(std::string para){
     int comType = 0;
     if(!para.empty()){
-        comType = std::stoi(para);
+        size_t consumed = 0;
+        comType = std::stoi(para, &consumed);
+        if (para.find_first_not_of(" \t\r\n", consumed) != std::string::npos) {
+            throw std::invalid_argument(
+                "ServoMoveStart accepts only comType; use startup servo_j settings for tuning");
+        }
     }
-    errno_t result = _ptr_robot->ServoMoveStart(comType);
+    errno_t result = fairino_hardware::start_servo_with_settings(
+        *_ptr_robot, comType, _servo_start_settings);
     if(result == 0){
         _servo_move_active = true;
         _servo_com_type = comType;
