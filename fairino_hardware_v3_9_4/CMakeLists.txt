@@ -117,6 +117,8 @@ install(FILES
 if(BUILD_TESTING)
   find_package(ament_lint_auto REQUIRED)
   find_package(ament_cmake_gmock REQUIRED)
+  ament_add_gmock(test_recovery_transport test/test_recovery_transport.cpp)
+  target_include_directories(test_recovery_transport PRIVATE include ${CMAKE_CURRENT_SOURCE_DIR})
   find_package(hardware_interface REQUIRED)
   # the following line skips the linter which checks for copyrights
   # comment the line when a copyright and license is added to all source files

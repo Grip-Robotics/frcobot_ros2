@@ -26,6 +26,7 @@
 #include <thread>
 #include "semaphore.h"
 #include "fairino_hardware/servo_j_streamer.hpp"
+#include "fairino_hardware/recovery_transport.hpp"
 #include "fairino_hardware/native_feedback_copy.hpp"
 #include "fairino_hardware/servo_j_diagnostics.hpp"
 
@@ -325,6 +326,8 @@ private:
     rclcpp::Service<fairino_msgs::srv::RemoteScriptContent>::SharedPtr _recv_ros_script_server;
     std::mutex _motion_mutex;
     std::mutex _sdk_mutex;
+    fairino_hardware::InterruptibleJogRpc _jog_rpc;
+    std::optional<uint8_t> _last_state_frame;
     fairino_hardware::NativeFeedbackCopy _native_feedback;
     std::unique_ptr<FairinoServoJRobot> _servo_j_robot;
     fairino_hardware::SystemMonotonicClock _monotonic_clock;

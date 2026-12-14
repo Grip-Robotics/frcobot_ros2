@@ -361,7 +361,7 @@ robot_command_thread::robot_command_thread(const std::string node_name):rclcpp::
 
     /***********************************创建字符串指令服务器*****************************************/
     _command_callback_group = this->create_callback_group(
-        rclcpp::CallbackGroupType::MutuallyExclusive);
+        rclcpp::CallbackGroupType::Reentrant);
     _state_callback_group = this->create_callback_group(
         rclcpp::CallbackGroupType::MutuallyExclusive);
     _action_callback_group = this->create_callback_group(
@@ -735,6 +735,11 @@ void robot_command_thread::_parseROSCommandData_callback(
                 res->cmd_res = std::string("-1");
             }else if(find_idx != _fr_function_list.end()){
                 try{
+                    if (func_name == "StopMotion" && para_list.empty()) {
+                        const auto stopped = _jog_rpc.stop_if_active(
+                            [this]() {return _ptr_robot->StopMotion();});
+                        if (stopped) {res->cmd_res = std::to_string(*stopped); return;}
+                    }
                     // Hold motion arbitration through dispatch so an action goal cannot reserve
                     // the controller between this check and an ordinary motion SDK call.
                     std::lock_guard<std::mutex> motion_lock(_motion_mutex);
@@ -753,7 +758,13 @@ void robot_command_thread::_parseROSCommandData_callback(
                         }
                     }
                     std::lock_guard<std::mutex> sdk_lock(_sdk_mutex);
-                    res->cmd_res = (this->*(find_idx->second))(para_list);
+                    if (func_name == "StartJOG") {
+                        res->cmd_res = std::to_string(_jog_rpc.run(
+                            [&]() {return std::stoi((this->*(find_idx->second))(para_list));},
+                            [this]() {return _ptr_robot->StopMotion();}));
+                    } else {
+                        res->cmd_res = (this->*(find_idx->second))(para_list);
+                    }
                 }catch(const std::invalid_argument& e){
                     RCLCPP_ERROR(rclcpp::get_logger(LOGGER_NAME),msgout[msg_id(invalid_datatype)]);
                     res->cmd_res = "-1";
@@ -856,22 +867,10 @@ void robot_command_thread::_fillJointPose(std::list<std::string>& data,JointPos&
 void robot_command_thread::_state_recv_callback(){
     auto msg = robot_feedback_msg();
     ROBOT_STATE_PKG ctrl_state{};
-    int res;
+    // SDK 2.3.4 reads its receive-thread cache without command I/O.
+    // Preserve the native feedback validation below while slow recovery RPCs run.
+    int res = _ptr_robot->GetRobotRealTimeState(&ctrl_state);
     bool corrupt_frame = false;
-    {
-        // GetRobotRealTimeState() and ServoJ share one SDK object and therefore
-        // the same mutex. Blocking here can hold it across a ServoJ deadline and
-        // abort the stream, so yield rather than wait. ServoJ holds the mutex
-        // only for one command, so losing the race costs a single state sample
-        // instead of silencing state for the whole trajectory.
-        std::unique_lock<std::mutex> sdk_lock(_sdk_mutex, std::try_to_lock);
-        if (!sdk_lock.owns_lock()) {
-            _trace_controller_state(ctrl_state, -1, now().nanoseconds(),
-                _monotonic_clock.now_nanoseconds(), true);
-            return;
-        }
-        res = _ptr_robot->GetRobotRealTimeState(&ctrl_state);
-    }
     if (res == 0) {
         const int64_t stamp = _monotonic_clock.now_nanoseconds();
         _native_feedback.poll(_controller_ip, stamp);
@@ -898,6 +897,8 @@ void robot_command_thread::_state_recv_callback(){
         RCLCPP_ERROR_THROTTLE(get_logger(), *get_clock(), 1000, "Invalid SDK feedback without a verified replacement");
         return;
     }
+    if (res == 0 && _last_state_frame && *_last_state_frame == ctrl_state.frame_cnt) {return;}
+    if (res == 0) {_last_state_frame = ctrl_state.frame_cnt;}
     const auto read_ros_ns = now().nanoseconds();
     const auto read_mono_ns = _monotonic_clock.now_nanoseconds();
     if (res == 0) {
