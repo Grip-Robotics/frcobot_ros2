@@ -1,6 +1,7 @@
 #ifndef FAIRINO_HARDWARE__REGULATED_QUEUE_FEEDBACK_HPP_
 #define FAIRINO_HARDWARE__REGULATED_QUEUE_FEEDBACK_HPP_
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cmath>
@@ -62,6 +63,17 @@ public:
         << ", queue=" << detail.queue
         << ", received_ros_ns=" << detail.received_ros_ns
         << ", received_mono_ns=" << detail.received_mono_ns << "]";
+      // Format the frozen history outside the realtime send loop.
+      message << " native_history(controller_ms/frame/position_deg/speed_deg_s)=[";
+      const size_t first = (history_next_ + history_.size() - history_count_) % history_.size();
+      for (size_t i = 0; i < history_count_; ++i) {
+        const auto & sample = history_[(first + i) % history_.size()];
+        const size_t axis = detail.joint - 1;
+        if (i) {message << ',';}
+        message << sample.ms << '/' << static_cast<unsigned>(sample.frame)
+          << '/' << sample.position[axis] << '/' << sample.speed[axis];
+      }
+      message << ']';
     }
     return message.str();
   }
@@ -72,6 +84,7 @@ public:
     start_ = start;
     deadline_ = deadline;
     joint_fault_.reset();
+    history_next_ = history_count_ = 0;
     fault_.store(Fault::None, std::memory_order_release);
     // Command bootstrap may have held the SDK lock. Require two newly
     // progressing frames to establish a fresh sequence before starting.
@@ -121,6 +134,18 @@ public:
     last_ms_ = ms;
     last_counter_ = state.frame_cnt;
 
+    // Keep the last distinct accepted native frames through the first fault.
+    // The recorder is bounded and never changes the decision or snapshot freshness.
+    if (deadline_ && fault() == Fault::None) {
+      auto & sample = history_[history_next_];
+      sample.ms = ms;
+      sample.frame = state.frame_cnt;
+      std::copy_n(state.jt_cur_pos, start_.size(), sample.position.begin());
+      std::copy_n(state.actual_qd, start_.size(), sample.speed.begin());
+      history_next_ = (history_next_ + 1) % history_.size();
+      history_count_ = std::min(history_count_ + 1, history_.size());
+    }
+
     const bool controller_ok = state.main_code == 0 && state.sub_code == 0 &&
       state.EmergencyStop == 0 && state.collisionState == 0 &&
       state.safety_stop0_state == 0 && state.safety_stop1_state == 0 &&
@@ -135,8 +160,6 @@ public:
       const char * reason = nullptr;
       if (!std::isfinite(position) || !std::isfinite(speed)) {
         reason = "non-finite position or speed";
-      } else if (std::abs(speed) > 210.0) {
-        reason = "reported speed exceeds 210 deg/s";
       } else if (deadline_ > received_ns &&
         (std::abs(position - start_[axis]) > 0.5 || std::abs(speed) > 0.5))
       {
@@ -201,6 +224,14 @@ private:
   std::atomic<uint64_t> published_{0};
   mutable std::mutex mutex_;
   ServoJQueueSnapshot snapshot_{};
+  struct NativeJointSample
+  {
+    int ms;
+    uint8_t frame;
+    std::array<double, 6> position, speed;
+  };
+  std::array<NativeJointSample, 8> history_{};
+  size_t history_next_{0}, history_count_{0};
   std::optional<JointFault> joint_fault_;
   std::array<double, 6> start_{};
   int64_t deadline_{0};

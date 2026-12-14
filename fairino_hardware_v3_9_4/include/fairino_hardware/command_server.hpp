@@ -26,9 +26,11 @@
 #include <thread>
 #include "semaphore.h"
 #include "fairino_hardware/servo_j_streamer.hpp"
+#include "fairino_hardware/recovery_transport.hpp"
 #include "fairino_hardware/servo_j_action_feedback.hpp"
 #include "fairino_hardware/controller_state_progress.hpp"
 #include "fairino_hardware/regulated_queue_feedback.hpp"
+#include "fairino_hardware/native_feedback_copy.hpp"
 #include "fairino_hardware/servo_j_diagnostics.hpp"
 
 using remote_cmd_server_srv_msg = fairino_msgs::srv::RemoteCmdInterface;
@@ -329,6 +331,7 @@ private:
     std::mutex _motion_mutex;
     fairino_hardware::ServoStartSettings _servo_start_settings;
     std::mutex _sdk_mutex;
+    fairino_hardware::InterruptibleJogRpc _jog_rpc;
     std::unique_ptr<FairinoServoJRobot> _servo_j_robot;
     fairino_hardware::SystemMonotonicClock _monotonic_clock;
     std::unique_ptr<fairino_hardware::ServoJStreamer> _servo_j_streamer;
@@ -337,6 +340,7 @@ private:
     fairino_hardware::ServoJActionFeedbackPublisher::SharedPtr _stream_feedback_messages;
     fairino_hardware::ControllerStateProgress _controller_state_progress;
     fairino_hardware::RegulatedQueueFeedback _regulated_feedback;
+    fairino_hardware::NativeFeedbackCopy _native_feedback;
     bool _regulated_queue{false};
     int64_t _last_state_publish_mono_ns{0};
     std::string _servo_trace_directory;

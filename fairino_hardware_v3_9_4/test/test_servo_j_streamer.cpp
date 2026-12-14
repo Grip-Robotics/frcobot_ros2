@@ -232,7 +232,7 @@ void seal_native_state(ROBOT_STATE_PKG & state)
   }
 }
 
-TEST(RegulatedQueueFeedback, CorruptFrameCannotLatchOverspeedOrRefreshFeedback)
+TEST(RegulatedQueueFeedback, CorruptFrameCannotRefreshFeedback)
 {
   using Feedback = fairino_hardware::RegulatedQueueFeedback;
   Feedback feedback;
@@ -261,7 +261,7 @@ TEST(RegulatedQueueFeedback, CorruptFrameCannotLatchOverspeedOrRefreshFeedback)
     EXPECT_EQ(after.received_mono_ns, before.received_mono_ns);
     EXPECT_EQ(after.sequence, before.sequence);
   }
-  // A valid next frame restores progress; a checksummed overspeed still stops.
+  // A valid next frame restores progress. Non-finite speed still stops.
   state.robotTime.millisecond = 25;
   state.actual_qd[5] = 100.;
   seal_native_state(state);
@@ -270,7 +270,7 @@ TEST(RegulatedQueueFeedback, CorruptFrameCannotLatchOverspeedOrRefreshFeedback)
   EXPECT_EQ(after.received_mono_ns, 1025000000LL);
   ++state.frame_cnt;
   state.robotTime.millisecond = 30;
-  state.actual_qd[5] = 1020.97;
+  state.actual_qd[5] = std::numeric_limits<double>::infinity();
   seal_native_state(state);
   feedback.observe(state, 1030000000LL);
   EXPECT_EQ(feedback.fault(), Feedback::Fault::JointState);
@@ -295,7 +295,7 @@ TEST(RegulatedQueueFeedback, RejectsNativeFrameWithWrongHeaderLengthOrChecksum)
   EXPECT_FALSE(fairino_hardware::valid_native_state_snapshot(state));
 }
 
-TEST(RegulatedQueueFeedback, RetainsFirstOverspeedFrameAndClearsItAtNextArm)
+TEST(RegulatedQueueFeedback, RetainsFirstStationaryStartFaultAndClearsItAtNextArm)
 {
   using Feedback = fairino_hardware::RegulatedQueueFeedback;
   Feedback feedback;
@@ -306,7 +306,7 @@ TEST(RegulatedQueueFeedback, RetainsFirstOverspeedFrameAndClearsItAtNextArm)
   state.frame_head = 0x5a5a;
   state.rbtEnableState = state.robot_state = state.program_state = 1;
   state.mc_queue_len = 21;
-  feedback.arm({}, 1000000000LL);
+  feedback.arm({}, 1030000000LL);
   state.frame_cnt = 80;
   state.robotTime.millisecond = 10;
   state.actual_qd[5] = -210.05;
@@ -319,7 +319,7 @@ TEST(RegulatedQueueFeedback, RetainsFirstOverspeedFrameAndClearsItAtNextArm)
   seal_native_state(state);
   feedback.observe(state, 1020000000LL, 123456999LL);
   const auto message = feedback.describe_latched_fault();
-  EXPECT_NE(message.find("J6: reported speed exceeds 210 deg/s"), std::string::npos);
+  EXPECT_NE(message.find("J6: start position or speed outside stationary bounds"), std::string::npos);
   EXPECT_NE(message.find("reported_speed_deg_s=-210.05"), std::string::npos);
   EXPECT_NE(message.find("controller_ms_of_day=43200010"), std::string::npos);
   EXPECT_NE(message.find("queue=21"), std::string::npos);
@@ -329,7 +329,41 @@ TEST(RegulatedQueueFeedback, RetainsFirstOverspeedFrameAndClearsItAtNextArm)
   EXPECT_EQ(feedback.describe_latched_fault(), "no pending feedback fault");
 }
 
-TEST(RegulatedQueueFeedback, UsesReportedSpeedWithoutPositionDerivedPeakChecks)
+TEST(RegulatedQueueFeedback, FreezesNativeHistoryOnFirstFault)
+{
+  using Feedback = fairino_hardware::RegulatedQueueFeedback;
+  Feedback feedback;
+  ROBOT_STATE_PKG state{};
+  state.frame_head = 0x5a5a;
+  state.rbtEnableState = state.robot_state = state.program_state = 1;
+  feedback.arm({}, 1000000000LL);
+  auto observe = [&](int i, double position, double speed, bool valid = true) {
+      state.robotTime.millisecond = i * 8;
+      state.frame_cnt = i;
+      state.jt_cur_pos[5] = position;
+      state.actual_qd[5] = speed;
+      seal_native_state(state);
+      if (!valid) {++state.check_sum;}
+      feedback.observe(state, 1000000000LL + i * 8000000LL);
+    };
+  for (int i = 1; i <= 8; ++i) {observe(i, -i, -162.5);}
+  observe(8, -500, -999);  // repeated controller identity
+  observe(9, -501, -999, false);
+  EXPECT_EQ(feedback.fault(), Feedback::Fault::None);
+  observe(10, -95.2158, std::numeric_limits<double>::infinity());
+  ASSERT_EQ(feedback.fault(), Feedback::Fault::JointState);
+  const auto message = feedback.describe_latched_fault();
+  EXPECT_NE(message.find("=[16/2/-2/-162.5,24/3/"), std::string::npos);
+  EXPECT_NE(message.find("64/8/-8/-162.5,80/10/-95.2158/inf]"), std::string::npos);
+  observe(11, -97, -225);
+  EXPECT_EQ(feedback.describe_latched_fault(), message);
+  feedback.arm({}, 1130000000LL);
+  observe(15, -110, -225);
+  const auto next = feedback.describe_latched_fault();
+  EXPECT_NE(next.find("=[120/15/-110/-225]"), std::string::npos);
+}
+
+TEST(RegulatedQueueFeedback, AcceptsFiniteSpeedSpikesDuringMotion)
 {
   using Feedback = fairino_hardware::RegulatedQueueFeedback;
   Feedback feedback;
@@ -341,8 +375,8 @@ TEST(RegulatedQueueFeedback, UsesReportedSpeedWithoutPositionDerivedPeakChecks)
   auto observe = [&](int ms, double position, double speed) {
       state.robotTime.millisecond = ms;
       ++state.frame_cnt;
-      state.jt_cur_pos[3] = position;
-      state.actual_qd[3] = speed;
+      state.jt_cur_pos[2] = position;
+      state.actual_qd[2] = speed;
       seal_native_state(state);
       feedback.observe(state, 1000000000LL + ms * 1000000LL);
     };
@@ -359,9 +393,15 @@ TEST(RegulatedQueueFeedback, UsesReportedSpeedWithoutPositionDerivedPeakChecks)
     ASSERT_TRUE(feedback.read(snapshot));
     EXPECT_EQ(snapshot.received_mono_ns, 1000000000LL + ms * 1000000LL);
   }
-  observe(30, -95.5, 210.05);
-  EXPECT_EQ(feedback.fault(), Feedback::Fault::JointState);
-  EXPECT_FALSE(feedback.read(snapshot));
+  // Replay the last two positions and speeds from the Biogas-ZH J3 fault.
+  observe(31, -56.3964, 33.6987);
+  observe(37, -56.1689, 416.828);
+  ASSERT_TRUE(feedback.read(snapshot));
+  EXPECT_EQ(snapshot.received_mono_ns, 1037000000LL);
+  observe(43, -55.94, -416.828);
+  EXPECT_EQ(feedback.fault(), Feedback::Fault::None);
+  ASSERT_TRUE(feedback.read(snapshot));
+  EXPECT_EQ(snapshot.received_mono_ns, 1043000000LL);
 }
 
 TEST(ServoJStreamerExecution, UsesAbsoluteDeadlinesUdpAndIncreasingIds)

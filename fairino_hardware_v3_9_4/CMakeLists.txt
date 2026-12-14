@@ -22,7 +22,7 @@ find_package(fairino_msgs REQUIRED)
 
 #set variable
 set(SRC_DIR EXP_SRC_DIR)
-file(GLOB SRC_DIR ./src/command_server.cpp ./src/command_server_node.cpp ./src/CNDE_thread.cpp ./src/global_val_def.cpp)
+file(GLOB SRC_DIR ./src/native_feedback_copy.cpp ./src/command_server.cpp ./src/command_server_node.cpp ./src/CNDE_thread.cpp ./src/global_val_def.cpp)
 file(GLOB EXP_SRC_DIR ./examples/src/*.cpp)
 
 #compile
@@ -119,6 +119,10 @@ install(FILES
 if(BUILD_TESTING)
   find_package(ament_lint_auto REQUIRED)
   find_package(ament_cmake_gmock REQUIRED)
+  ament_add_gmock(test_native_feedback_copy test/test_native_feedback_copy.cpp src/native_feedback_copy.cpp)
+  target_include_directories(test_native_feedback_copy PRIVATE include ${CMAKE_CURRENT_SOURCE_DIR})
+  ament_add_gmock(test_recovery_transport test/test_recovery_transport.cpp)
+  target_include_directories(test_recovery_transport PRIVATE include ${CMAKE_CURRENT_SOURCE_DIR})
   find_package(hardware_interface REQUIRED)
   # the following line skips the linter which checks for copyrights
   # comment the line when a copyright and license is added to all source files
