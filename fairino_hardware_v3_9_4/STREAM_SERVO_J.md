@@ -454,3 +454,23 @@ timestamps and the chosen advance before submitting the goal. Those intended
 timestamps are not reconstructed from actual first-send time, which would hide
 startup error. This feature shifts the complete existing queue schedule and does
 not change targets, command duration, refill rules or controller settings.
+
+### Scheduled feedback and fault reporting
+
+The command server spins the existing controller-state timer on its own executor.
+The state callback offers trace lines to a 128-line queue. A slow disk may drop
+trace lines, counted in `trace_drops_total`, without blocking state polling.
+The sender still stops when the latest accepted controller state exceeds 50 ms.
+The fault reports the age at the failed check, the last queue depth, the maximum
+poll gap and SDK read duration for the goal, and counts of repeated, invalid
+and non-progressing observations.
+
+Finite reported speeds during motion have no magnitude cutoff. The driver
+still checks stationary starts, finite joint feedback, controller faults,
+queue depth and freshness, and the commanded trajectory limits.
+
+A new goal can supersede a previous missing ServoMoveEnd reply only with a
+matched start, all ServoJ replies accounted for and otherwise clean tracking.
+Admission requires progressing valid stationary frames with motion done and
+an empty queue. The original timeout remains in the session diagnostics.
+There is no motion retry. The new ServoMoveStart begins a fresh UDP session.

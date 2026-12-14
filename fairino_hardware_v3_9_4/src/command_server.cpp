@@ -401,7 +401,7 @@ robot_command_thread::robot_command_thread(const std::string node_name,
     _command_callback_group = this->create_callback_group(
         rclcpp::CallbackGroupType::Reentrant);
     _state_callback_group = this->create_callback_group(
-        rclcpp::CallbackGroupType::MutuallyExclusive);
+        rclcpp::CallbackGroupType::MutuallyExclusive, false);
     _action_callback_group = this->create_callback_group(
         rclcpp::CallbackGroupType::Reentrant);
     _recv_ros_command_server = this->create_service<remote_cmd_server_srv_msg>(
@@ -504,8 +504,10 @@ robot_command_thread::robot_command_thread(const std::string node_name,
         } else {
             stream_config.trace_capacity = static_cast<size_t>(std::clamp<int64_t>(
                 this->get_parameter("servo_j.trace_samples").as_int(), 1, 32768));
-            _servo_trace_states = std::make_unique<fairino_hardware::BoundedJsonlFile>(
+            auto file = std::make_shared<fairino_hardware::BoundedJsonlFile>(
                 _servo_trace_directory + "/controller-state.jsonl");
+            _servo_trace_states = std::make_unique<fairino_hardware::AsyncStateTrace>(
+                [file](const std::string & line) {return file->append(line);});
             _servo_trace_events = std::make_unique<fairino_hardware::BoundedJsonlFile>(
                 _servo_trace_directory + "/stream-events.jsonl", 1024 * 1024);
             RCLCPP_INFO(get_logger(), "ServoJ trace enabled: %s (%zu samples)",
@@ -622,7 +624,8 @@ rclcpp_action::GoalResponse robot_command_thread::_handle_stream_goal(
     if (_regulated_queue) {
         std::array<double, 6> start;
         std::copy_n(request.joints_deg.begin(), start.size(), start.begin());
-        _regulated_feedback.arm(start, request.first_send_deadline_mono_ns);
+        _regulated_feedback.arm(start, request.first_send_deadline_mono_ns,
+            _monotonic_clock.now_nanoseconds());
     }
     return rclcpp_action::GoalResponse::ACCEPT_AND_EXECUTE;
 }
@@ -717,6 +720,10 @@ void robot_command_thread::_execute_stream(
     if (_regulated_queue) {
         const auto fault = _regulated_feedback.fault();
         using Feedback = fairino_hardware::RegulatedQueueFeedback;
+        if (metrics.stale_age_ns) {
+            metrics.message += _regulated_feedback.describe_stale(metrics,
+                _servo_trace_states ? _servo_trace_states->dropped() : 0);
+        }
         if (!metrics.success && fault != Feedback::Fault::None) {
             metrics.message += ": " + _regulated_feedback.describe_latched_fault();
         }
@@ -973,7 +980,9 @@ void robot_command_thread::_state_recv_callback(){
     ROBOT_STATE_PKG ctrl_state{};
     // SDK 2.3.4 reads its receive-thread cache without command I/O.
     // Preserve the native feedback validation below while slow recovery RPCs run.
+    const auto poll_begin = _monotonic_clock.now_nanoseconds();
     int res = _ptr_robot->GetRobotRealTimeState(&ctrl_state);
+    const auto poll_end = _monotonic_clock.now_nanoseconds();
     if (res == 0 && !_regulated_queue && !fairino_hardware::valid_state_snapshot(ctrl_state)) {return;}
     const auto read_ros_ns = now().nanoseconds();
     const auto read_mono_ns = _monotonic_clock.now_nanoseconds();
@@ -991,19 +1000,20 @@ void robot_command_thread::_state_recv_callback(){
                 RCLCPP_INFO_ONCE(get_logger(), "Native speed recovery verified on the active SDK feedback connection");
             }
         }
-        if (res == 0 && !fairino_hardware::valid_native_state_snapshot(ctrl_state)) {
+        const bool invalid = res == 0 && !fairino_hardware::valid_native_state_snapshot(ctrl_state);
+        _regulated_feedback.record_poll(poll_begin, poll_end, invalid);
+        if (invalid) {
             _trace_controller_state(ctrl_state, res, read_ros_ns, read_mono_ns, false, false);
             RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 1000,
                 "Discarding invalid native feedback frame; last valid feedback retains its original age");
             return;
         }
         const auto previous_fault = _regulated_feedback.fault();
-        if (res == 0 && process_udp_diagnostics().stream_healthy()) {
-            _regulated_feedback.observe(ctrl_state, read_mono_ns, read_ros_ns);
-        }
-        else {
-            using Fault = fairino_hardware::RegulatedQueueFeedback::Fault;
-            _regulated_feedback.invalidate(res == 0 ? Fault::Reply : Fault::SdkRead);
+        if (res == 0) {
+            _regulated_feedback.observe(ctrl_state, read_mono_ns, read_ros_ns,
+                process_udp_diagnostics().health());
+        } else {
+            _regulated_feedback.invalidate(fairino_hardware::RegulatedQueueFeedback::Fault::SdkRead);
         }
         if (read_mono_ns - _last_state_publish_mono_ns < 47500000LL) {
             if (previous_fault == fairino_hardware::RegulatedQueueFeedback::Fault::None &&
@@ -1249,13 +1259,11 @@ void robot_command_thread::_trace_controller_state(const ROBOT_STATE_PKG & state
         row << ",\"observed_sample_unchanged_ns\":";
         if (_servo_trace_have_state) {row << read_mono_ns - _servo_trace_last_change_ns;}
         else {row << "null";}
+        row << ",\"trace_drops_total\":" << _servo_trace_states->dropped();
         row << ",\"udp_replies\":";
         if (_servo_j_robot) {_servo_j_robot->write_udp_summary(row);} else {row << "null";}
         row << '}';
-        if (!_servo_trace_states->append(row.str())) {
-            RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000,
-                "ServoJ controller trace write failed");
-        }
+        _servo_trace_states->offer(row.str());
     } catch (const std::exception & error) {
         RCLCPP_WARN_THROTTLE(get_logger(), *get_clock(), 5000,
             "ServoJ controller trace unavailable: %s", error.what());

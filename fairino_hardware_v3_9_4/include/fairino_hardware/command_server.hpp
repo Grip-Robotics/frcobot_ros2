@@ -50,6 +50,7 @@ public:
     robot_command_thread(const std::string node_name,
       fairino_hardware::ServoJQueueConfig queue = {});
     ~robot_command_thread();
+    rclcpp::CallbackGroup::SharedPtr state_group() const {return _state_callback_group;}
     
     //点位信息设置类
     std::string defJntPosition(std::string pos);
@@ -344,7 +345,7 @@ private:
     bool _regulated_queue{false};
     int64_t _last_state_publish_mono_ns{0};
     std::string _servo_trace_directory;
-    std::unique_ptr<fairino_hardware::BoundedJsonlFile> _servo_trace_states;
+    std::unique_ptr<fairino_hardware::AsyncStateTrace> _servo_trace_states;
     std::unique_ptr<fairino_hardware::BoundedJsonlFile> _servo_trace_events;
     unsigned int _servo_trace_fault_slot = 0;
     bool _servo_trace_have_state = false;

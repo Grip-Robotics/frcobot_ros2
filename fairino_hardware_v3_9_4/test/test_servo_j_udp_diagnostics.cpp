@@ -49,6 +49,40 @@ TEST(ServoUdpDiagnostics, CorrelatesCounterWrapWithoutCallingItPhysicalCompletio
   EXPECT_NE(out.str().find("\"physical_completion_known\":false"), std::string::npos);
 }
 
+TEST(ServoUdpDiagnostics, OnlyIsolatedMissingEndCanBeSuperseded)
+{
+  auto tracker = std::make_unique<ServoUdpTracker>();
+  start(*tracker);
+  tracker->call({200, 376, 123});
+  tracker->call({300, 690, -1});
+  auto health = tracker->health(50000301);
+  ASSERT_NE(health.error, nullptr);
+  EXPECT_EQ(health.missing_end_ns, 0);
+  tracker->reply(reply(250, 1));
+  EXPECT_EQ(tracker->health(50000300).error, nullptr);
+  EXPECT_EQ(tracker->health(50000301).missing_end_ns, 300);
+  tracker->call({60000000, 689, -1});
+  tracker->reply(reply(60000001, 2, 690));  // late end cannot satisfy a new start
+  health = tracker->health(110000001);
+  ASSERT_NE(health.error, nullptr);
+  EXPECT_EQ(health.missing_end_ns, 0);
+  EXPECT_EQ(health.session, 2U);
+}
+
+TEST(ServoUdpDiagnostics, RejectedReplyStillBlocksRecovery)
+{
+  auto tracker = std::make_unique<ServoUdpTracker>();
+  start(*tracker);
+  tracker->call({200, 376, 123});
+  auto rejected = reply(250, 1);
+  rejected.content[0] = '0';
+  tracker->reply(rejected);
+  tracker->call({300, 690, -1});
+  const auto health = tracker->health(50000301);
+  EXPECT_STREQ(health.error, "controller rejected UDP command");
+  EXPECT_EQ(health.missing_end_ns, 0);
+}
+
 TEST(ServoUdpDiagnostics, LostReplyDoesNotBecomeAFalseWrapMatch)
 {
   auto tracker = std::make_unique<ServoUdpTracker>();

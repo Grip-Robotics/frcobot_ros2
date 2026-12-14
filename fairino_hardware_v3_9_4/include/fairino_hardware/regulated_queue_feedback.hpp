@@ -6,11 +6,13 @@
 #include <atomic>
 #include <cmath>
 #include <limits>
+#include <iomanip>
 #include <mutex>
 #include <optional>
 #include <sstream>
 
 #include "fairino_hardware/servo_j_streamer.hpp"
+#include "fairino_hardware/servo_j_udp_diagnostics.hpp"
 
 namespace fairino_hardware
 {
@@ -47,12 +49,40 @@ public:
 
   Fault fault() const {return fault_.load(std::memory_order_acquire);}
 
+  void record_poll(int64_t begin, int64_t end, bool invalid)
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!deadline_ || begin < armed_ns_) {return;}
+    max_poll_gap_ns_ = std::max(max_poll_gap_ns_, begin - last_poll_ns_);
+    last_poll_ns_ = begin;
+    max_read_ns_ = std::max(max_read_ns_, end - begin);
+    if (invalid) {++invalid_;}
+  }
+
+  std::string describe_stale(const ServoJStreamMetrics & metrics, uint64_t dropped) const
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::ostringstream out;
+    out << std::fixed << std::setprecision(2)
+        << " [age_ms=" << metrics.stale_age_ns / 1e6
+        << ", queue=" << metrics.stale_queue_length
+        << ", max_poll_gap_ms=" << std::max(max_poll_gap_ns_, metrics.stale_at_ns - last_poll_ns_) / 1e6
+        << ", max_sdk_read_ms=" << max_read_ns_ / 1e6
+        << ", repeated=" << repeated_ << ", invalid=" << invalid_
+        << ", rejected_progress=" << rejected_ << ", trace_drops_total=" << dropped << "]";
+    return out.str();
+  }
+
   // Only called after the streamer exits its realtime send loop.
   std::string describe_latched_fault() const
   {
     std::lock_guard<std::mutex> lock(mutex_);
     std::ostringstream message;
     message << describe(fault());
+    if (reply_fault_.error) {
+      message << " [" << reply_fault_.error << ", session=" << reply_fault_.session
+        << ", ServoJ replies=" << reply_fault_.matched << "/" << reply_fault_.calls << "]";
+    }
     if (joint_fault_) {
       const auto & detail = *joint_fault_;
       message << " [J" << detail.joint << ": " << detail.reason
@@ -78,12 +108,17 @@ public:
     return message.str();
   }
 
-  void arm(const std::array<double, 6> & start, int64_t deadline)
+  void arm(const std::array<double, 6> & start, int64_t deadline, int64_t armed_ns = 0)
   {
     std::lock_guard<std::mutex> lock(mutex_);
     start_ = start;
     deadline_ = deadline;
     joint_fault_.reset();
+    armed_ns_ = armed_ns;
+    reply_fault_ = {};
+    last_poll_ns_ = armed_ns;
+    max_poll_gap_ns_ = max_read_ns_ = 0;
+    repeated_ = invalid_ = rejected_ = 0;
     history_next_ = history_count_ = 0;
     fault_.store(Fault::None, std::memory_order_release);
     // Command bootstrap may have held the SDK lock. Require two newly
@@ -108,14 +143,32 @@ public:
   }
 
   template<typename State>
-  void observe(const State & state, int64_t received_ns, int64_t received_ros_ns = 0)
+  void observe(const State & state, int64_t received_ns, int64_t received_ros_ns = 0,
+    ServoUdpHealth udp = {})
   {
     // The SDK receive thread can overwrite its cache during GetRobotRealTimeState's memcpy.
     if (!valid_native_state_snapshot(state)) {return;}
     std::lock_guard<std::mutex> lock(mutex_);
+    if (received_ns < armed_ns_) {return;}
+    if (udp.error) {
+      // Only a previous end ACK can be superseded. No retry, synthetic reply
+      // or tracker reset. Normal two-frame admission and start checks below
+      // remain mandatory. The new ServoMoveStart begins its own UDP session.
+      const bool previous_end = udp.missing_end_ns && udp.missing_end_ns < armed_ns_ &&
+        received_ns < deadline_ && state.motion_done == 1 && state.mc_queue_len == 0;
+      if (!previous_end) {
+        if (latch(Fault::Reply)) {reply_fault_ = udp;}
+        ready_ = false;
+        publish();
+        return;
+      }
+    }
     const auto & t = state.robotTime;
     const int ms = (((t.hour * 60) + t.minute) * 60 + t.second) * 1000 + t.millisecond;
-    if (snapshot_.sequence && ms == last_ms_ && state.frame_cnt == last_counter_) {return;}
+    if (snapshot_.sequence && ms == last_ms_ && state.frame_cnt == last_counter_) {
+      ++repeated_;
+      return;
+    }
     const int progress = (ms - last_ms_ + 86400000) % 86400000;
     const auto gap = received_ns - snapshot_.received_mono_ns;
     const auto step = static_cast<uint8_t>(state.frame_cnt - last_counter_);
@@ -129,7 +182,7 @@ public:
     // A rejected SDK cache read never restamps the last good observation.
     // The streamer stops if that observation ages out. A validated frame
     // reporting a safety fault still latches immediately.
-    if (!valid) {return;}
+    if (!valid) {++rejected_; return;}
     snapshot_ = {state.mc_queue_len, received_ns, snapshot_.sequence + 1};
     last_ms_ = ms;
     last_counter_ = state.frame_cnt;
@@ -234,7 +287,10 @@ private:
   size_t history_next_{0}, history_count_{0};
   std::optional<JointFault> joint_fault_;
   std::array<double, 6> start_{};
-  int64_t deadline_{0};
+  int64_t deadline_{0}, armed_ns_{0};
+  ServoUdpHealth reply_fault_{};
+  int64_t last_poll_ns_{0}, max_poll_gap_ns_{0}, max_read_ns_{0};
+  uint64_t repeated_{0}, invalid_{0}, rejected_{0};
   int last_ms_{0};
   uint8_t last_counter_{0};
   bool have_flow_baseline_{false};

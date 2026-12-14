@@ -77,6 +77,15 @@ struct ServoUdpReply
   std::array<char, 64> content{};
 };
 
+struct ServoUdpHealth
+{
+  const char * error{nullptr};
+  uint64_t session{0}, matched{0}, calls{0};
+  // Set only for an isolated missing end ACK. The guard still has to verify
+  // a different goal and fresh, stationary controller state before admission.
+  int64_t missing_end_ns{0};
+};
+
 // This state is accessed only by the ordinary trace writer, never by either
 // SDK thread. Frame counters are eight bits; a unique pending candidate is an
 // inference, not controller proof of acceptance or physical completion.
@@ -137,29 +146,43 @@ public:
     pending = Pending{state_.session, ordinal, event.mono_ns, event.command_id, false};
   }
 
-  bool healthy(int64_t now) const
+  ServoUdpHealth health(int64_t now) const
   {
     constexpr int64_t maximum_reply_age_ns = 50000000;
-    if (!state_.session) {return true;}
-    if (state_.degraded || reply_rejected_ || state_.ambiguous || state_.malformed) {return false;}
+    if (!state_.session) {return {};}
+    const auto failure = [&](const char * reason, int64_t missing_end = 0) {
+        return ServoUdpHealth{reason, state_.session, state_.matched_replies, state_.calls, missing_end};
+      };
+    if (state_.degraded) {return failure("reply tracking lost sync");}
+    if (reply_rejected_) {return failure("controller rejected UDP command");}
+    if (state_.ambiguous) {return failure("ambiguous UDP counter");}
+    if (state_.malformed) {return failure("malformed UDP reply");}
     const auto valid_age = [&](int64_t issued, int64_t reply) {
         return issued <= now && (reply == 0 ? now - issued : reply - issued) <=
           maximum_reply_age_ns;
       };
-    if (!valid_age(state_.start_call_ns, state_.start_reply_ns) ||
-      (state_.end_call_ns && !valid_age(state_.end_call_ns, state_.end_reply_ns)) ||
-      state_.maximum_reply_rtt_ns > maximum_reply_age_ns)
-    {
-      return false;
+    if (!valid_age(state_.start_call_ns, state_.start_reply_ns)) {
+      return failure("ServoMoveStart reply missing or late (>50 ms)");
+    }
+    if (state_.maximum_reply_rtt_ns > maximum_reply_age_ns) {
+      return failure("ServoJ reply late (>50 ms)");
     }
     // Any missing old ordinal is unsafe even if later replies arrived.
     const auto first = state_.calls > pending_.size() ?
       state_.calls - pending_.size() + 1 : 1;
     for (auto ordinal = first; ordinal <= state_.calls; ++ordinal) {
       const auto & pending = pending_[ordinal % pending_.size()];
-      if (!pending.replied && !valid_age(pending.mono_ns, 0)) {return false;}
+      if (!pending.replied && !valid_age(pending.mono_ns, 0)) {
+        return failure("ServoJ reply missing (>50 ms)");
+      }
     }
-    return true;
+    if (state_.end_call_ns && !valid_age(state_.end_call_ns, state_.end_reply_ns)) {
+      if (state_.end_reply_ns) {return failure("ServoMoveEnd reply late (>50 ms)");}
+      const bool isolated = state_.start_reply_ns && state_.calls == state_.matched_replies &&
+        !state_.unmatched && now > state_.end_call_ns;
+      return failure("ServoMoveEnd reply missing (>50 ms)", isolated ? state_.end_call_ns : 0);
+    }
+    return {};
   }
 
   void degrade() {state_.degraded = true;}
@@ -396,12 +419,12 @@ public:
     tracker_.write_history(out);
   }
 
-  bool stream_healthy()
+  ServoUdpHealth health()
   {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (!enabled()) {return false;}
+    if (!enabled()) {return {"UDP reply callback disabled"};}
     drain();
-    return tracker_.healthy(now_ns());
+    return tracker_.health(now_ns());
   }
 
   static int64_t now_ns() noexcept

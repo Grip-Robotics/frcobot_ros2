@@ -232,6 +232,53 @@ void seal_native_state(ROBOT_STATE_PKG & state)
   }
 }
 
+TEST(RegulatedQueueFeedback, MissingEndOnlyRecoversOnFreshStationaryNewGoal)
+{
+  using Feedback = fairino_hardware::RegulatedQueueFeedback;
+  Feedback feedback;
+  ROBOT_STATE_PKG state{};
+  state.frame_head = 0x5a5a;
+  state.motion_done = state.rbtEnableState = state.robot_state = state.program_state = 1;
+  fairino_hardware::ServoUdpHealth udp{"ServoMoveEnd reply missing", 11, 1000, 1000, 1000000};
+  auto observe = [&](int ms) {
+      state.robotTime.millisecond = ms;
+      ++state.frame_cnt;
+      seal_native_state(state);
+      feedback.observe(state, ms * 1000000LL, 0, udp);
+    };
+  fairino_hardware::ServoJQueueSnapshot snapshot{};
+  feedback.arm({}, 200000000, 100000000);
+  observe(99);
+  observe(105);
+  EXPECT_FALSE(feedback.read(snapshot));
+  observe(111);
+  ASSERT_TRUE(feedback.read(snapshot));
+  observe(201);
+  EXPECT_FALSE(feedback.read(snapshot));
+  EXPECT_EQ(feedback.fault(), Feedback::Fault::Reply);
+  EXPECT_NE(feedback.describe_latched_fault().find("session=11, ServoJ replies=1000/1000"),
+    std::string::npos);
+  feedback.arm({}, 300000000, 210000000);
+  state.motion_done = 0;
+  observe(220);
+  EXPECT_EQ(feedback.fault(), Feedback::Fault::Reply);
+  state.motion_done = 1;
+  feedback.arm({}, 300000000, 225000000);
+  state.mc_queue_len = 1;
+  observe(230);
+  EXPECT_EQ(feedback.fault(), Feedback::Fault::Reply);
+  state.mc_queue_len = 0;
+  feedback.arm({}, 300000000, 235000000);
+  state.actual_qd[1] = 1.;
+  observe(240);
+  EXPECT_EQ(feedback.fault(), Feedback::Fault::JointState);
+  state.actual_qd[1] = 0.;
+  feedback.arm({}, 300000000, 245000000);
+  udp.missing_end_ns = 246000000;
+  observe(250);
+  EXPECT_EQ(feedback.fault(), Feedback::Fault::Reply);
+}
+
 TEST(RegulatedQueueFeedback, CorruptFrameCannotRefreshFeedback)
 {
   using Feedback = fairino_hardware::RegulatedQueueFeedback;
@@ -1040,6 +1087,30 @@ TEST(ServoJStreamerDiagnostics, DisabledCaptureAndSummaryDoNotDumpSamples)
   EXPECT_NE(out.str().find("\"trace_capacity\":0"), std::string::npos);
 }
 
+TEST(ServoJStreamerDiagnostics, BlockedWriterDropsExcessAndDrainsOnShutdown)
+{
+  std::promise<void> writing, release;
+  auto gate = release.get_future().share();
+  size_t written = 0;
+  {
+    fairino_hardware::AsyncStateTrace trace([&](const auto &) {
+        if (!written++) {writing.set_value(); gate.wait();}
+        return true;
+      });
+    auto started = writing.get_future();
+    while (!trace.offer("first")) {std::this_thread::yield();}
+    const auto initial_drops = trace.dropped();
+    if (started.wait_for(std::chrono::seconds(2)) != std::future_status::ready) {
+      release.set_value();
+      FAIL() << "trace writer did not start";
+    }
+    for (int i = 0; i < 150; ++i) {trace.offer("row");}
+    EXPECT_EQ(trace.dropped() - initial_drops, 22U);
+    release.set_value();
+  }
+  EXPECT_EQ(written, 129U);
+}
+
 TEST(ServoJStreamerDiagnostics, JsonFileRotationBoundsRetentionAndNonfiniteIsNull)
 {
   char directory[] = "/tmp/servo-diagnostics-XXXXXX";
@@ -1576,6 +1647,15 @@ TEST(ServoJQueue, UnchangedFrameExpiresRatherThanBeingRestamped)
   const auto result = streamer.run_reserved(queue_request());
   EXPECT_FALSE(result.success);
   EXPECT_NE(result.message.find("older than 50 ms"), std::string::npos);
+  EXPECT_GT(result.stale_age_ns, 50000000);
+  EXPECT_EQ(result.stale_queue_length, 0);
+  fairino_hardware::RegulatedQueueFeedback guard;
+  guard.arm({}, robot.origin, robot.origin);
+  guard.record_poll(robot.origin, robot.origin + 20000, true);
+  const auto detail = guard.describe_stale(result, 3);
+  EXPECT_NE(detail.find("max_sdk_read_ms=0.02"), std::string::npos);
+  EXPECT_NE(detail.find("invalid=1"), std::string::npos);
+  EXPECT_NE(detail.find("trace_drops_total=3"), std::string::npos);
   EXPECT_EQ(result.samples_sent, 13U);
 }
 

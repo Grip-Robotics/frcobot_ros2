@@ -43,6 +43,9 @@ struct ServoJStreamMetrics
   bool queue_primed{false};
   uint64_t queue_drain_frames{0};
   int64_t queue_drain_ns{0};
+  int64_t stale_age_ns{0};
+  int64_t stale_at_ns{0};
+  int stale_queue_length{0};
   int64_t first_send_deadline_mono_ns{0};
   int64_t servo_start_begin_mono_ns{0};
   int64_t servo_start_return_mono_ns{0};

@@ -371,6 +371,9 @@ ServoJStreamMetrics ServoJStreamer::run_reserved(
         queue_snapshot.queue_length < 0 || queue_snapshot.queue_length > config_.queue.maximum_queue)
       {return "Invalid queue feedback or queue ceiling exceeded";}
       if (now - queue_snapshot.received_mono_ns > 50000000LL) {
+        metrics.stale_age_ns = now - queue_snapshot.received_mono_ns;
+        metrics.stale_at_ns = now;
+        metrics.stale_queue_length = queue_snapshot.queue_length;
         return "Queue feedback older than 50 ms";
       }
       const auto & previous = last_queue_snapshot_;

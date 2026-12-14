@@ -13,8 +13,14 @@ int main(int argc, char *argv[]){
     auto CNDE_node = std::make_shared<CNDE_recv_thread>("CNDE_thread");
     mulexecutor.add_node(CNDE_node);//状态反馈节点加入执行器
 
+    // The same wall timer polls the SDK cache, independently of command RPCs.
+    rclcpp::executors::SingleThreadedExecutor feedback;
+    feedback.add_callback_group(command_server_node->state_group(),
+        command_server_node->get_node_base_interface());
+    std::thread poller([&feedback] {feedback.spin();});
     mulexecutor.spin();
     rclcpp::shutdown();
+    poller.join();
 
     return 0;
 }

@@ -1,7 +1,12 @@
 #ifndef FAIRINO_HARDWARE__SERVO_J_DIAGNOSTICS_HPP_
 #define FAIRINO_HARDWARE__SERVO_J_DIAGNOSTICS_HPP_
 
+#include <atomic>
 #include <cmath>
+#include <condition_variable>
+#include <deque>
+#include <functional>
+#include <thread>
 #include <filesystem>
 #include <fstream>
 #include <mutex>
@@ -70,6 +75,59 @@ private:
   std::string path_;
   size_t maximum_bytes_;
   std::mutex mutex_;
+};
+
+// Keep file rotation, writes and flushes off the controller polling thread.
+// Overflow loses trace lines only. Shutdown drains accepted lines in order.
+class AsyncStateTrace
+{
+public:
+  using Write = std::function<bool(const std::string &)>;
+  explicit AsyncStateTrace(Write write) : write_(std::move(write)), worker_([this] {run();}) {}
+  ~AsyncStateTrace()
+  {
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      closing_ = true;
+    }
+    ready_.notify_one();
+    worker_.join();
+  }
+
+  bool offer(std::string line)
+  {
+    std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
+    if (!lock || lines_.size() >= 128) {++dropped_; return false;}
+    lines_.push_back(std::move(line));
+    lock.unlock();
+    ready_.notify_one();
+    return true;
+  }
+
+  uint64_t dropped() const {return dropped_.load();}
+
+private:
+  void run()
+  {
+    for (;;) {
+      std::unique_lock<std::mutex> lock(mutex_);
+      ready_.wait(lock, [this] {return closing_ || !lines_.empty();});
+      if (lines_.empty()) {return;}
+      auto line = std::move(lines_.front());
+      lines_.pop_front();
+      lock.unlock();
+      try {
+        if (!write_(line)) {++dropped_;}
+      } catch (...) {++dropped_;}
+    }
+  }
+  Write write_;
+  std::mutex mutex_;
+  std::condition_variable ready_;
+  std::deque<std::string> lines_;
+  bool closing_{false};
+  std::atomic<uint64_t> dropped_{0};
+  std::thread worker_;
 };
 
 }  // namespace fairino_hardware
