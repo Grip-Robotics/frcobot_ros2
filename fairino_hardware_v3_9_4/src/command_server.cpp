@@ -702,7 +702,8 @@ void robot_command_thread::_execute_stream(
         // planned send deadline or extending the streamer's freshness limit.
         const auto now = _monotonic_clock.now_nanoseconds();
         const auto admission_deadline = std::min<int64_t>(
-            now + 120000000, request.first_send_deadline_mono_ns - 20000000);
+            now + 120000000,
+            request.first_send_deadline_mono_ns - fairino_hardware::kServoMoveStartLeadNs);
         fairino_hardware::ServoJQueueSnapshot feedback;
         for (auto wake = now; wake > 0 && wake < admission_deadline &&
             !_regulated_feedback.read(feedback); wake = _monotonic_clock.now_nanoseconds())

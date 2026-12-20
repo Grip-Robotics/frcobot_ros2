@@ -56,7 +56,11 @@ struct ServoJQueueSnapshot
   int queue_length{0};
   int64_t received_mono_ns{0};
   uint64_t sequence{0};
+  // Valid feedback, but startup must wait for stationary confirmation.
+  bool settling{false};
 };
+
+inline constexpr int64_t kServoMoveStartLeadNs = 20000000LL;
 
 inline constexpr double kRegulatedServoJFiveSdkSec = 0.005;
 inline constexpr double kRegulatedServoJFiveHostSec = 0.005005;

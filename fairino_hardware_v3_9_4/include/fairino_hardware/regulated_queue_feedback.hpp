@@ -120,6 +120,7 @@ public:
     max_poll_gap_ns_ = max_read_ns_ = 0;
     repeated_ = invalid_ = rejected_ = 0;
     history_next_ = history_count_ = 0;
+    stationary_frames_needed_ = 0;
     fault_.store(Fault::None, std::memory_order_release);
     // Command bootstrap may have held the SDK lock. Require two newly
     // progressing frames to establish a fresh sequence before starting.
@@ -206,6 +207,12 @@ public:
       (state.robot_state == 1 || state.robot_state == 2) &&
       (state.program_state == 1 || state.program_state == 2) &&
       state.mc_queue_len >= 0 && state.mc_queue_len <= 32;
+    // Only an idle, empty controller with healthy replies may settle. End
+    // this window before ServoMoveStart, even if the worker wakes up late.
+    const bool before_send = deadline_ > received_ns;
+    const bool can_settle = before_send && deadline_ - received_ns > kServoMoveStartLeadNs &&
+      controller_ok && state.motion_done == 1 && state.mc_queue_len == 0 && !udp.error;
+    bool speed_outside = false;
     std::optional<JointFault> invalid_joint;
     for (size_t axis = 0; axis < start_.size(); ++axis) {
       const double position = state.jt_cur_pos[axis];
@@ -213,10 +220,13 @@ public:
       const char * reason = nullptr;
       if (!std::isfinite(position) || !std::isfinite(speed)) {
         reason = "non-finite position or speed";
-      } else if (deadline_ > received_ns &&
-        (std::abs(position - start_[axis]) > 0.5 || std::abs(speed) > 0.5))
-      {
-        reason = "start position or speed outside stationary bounds";
+      } else if (before_send) {
+        const bool moving = std::abs(speed) > 0.5;
+        if (std::abs(position - start_[axis]) > 0.5 || (moving && !can_settle)) {
+          reason = "start position or speed outside stationary bounds";
+        }
+        // Keep checking other axes even when this one needs time to settle.
+        speed_outside = speed_outside || moving;
       }
       if (reason) {
         invalid_joint = JointFault{axis + 1, reason, position, speed, ms, state.frame_cnt,
@@ -226,6 +236,20 @@ public:
     }
     if (!controller_ok) {latch(Fault::ControllerState);}
     if (invalid_joint && latch(Fault::JointState)) {joint_fault_ = invalid_joint;}
+    if (stationary_frames_needed_ && before_send &&
+      (state.motion_done != 1 || state.mc_queue_len != 0))
+    {
+      latch(Fault::ControllerState);
+    }
+    if (can_settle && fault() == Fault::None) {
+      // Count accepted native frames, never repeated reads of the SDK cache.
+      // Another excursion restarts confirmation without moving the deadline.
+      if (speed_outside) {
+        stationary_frames_needed_ = 3;
+      } else if (stationary_frames_needed_) {
+        --stationary_frames_needed_;
+      }
+    }
     have_flow_baseline_ = controller_ok && !invalid_joint;
     ready_ = have_flow_baseline_ && progressing;
     publish();
@@ -235,15 +259,18 @@ public:
   {
     const auto packed = published_.load(std::memory_order_acquire);
     if (packed == 0) {return false;}
-    const auto stamp = packed >> kQueueBits;
+    const auto stamp = packed >> kSnapshotBits;
     // The monotonic observation time is also a unique, increasing frame key.
-    snapshot = {static_cast<int>(packed & kQueueMask), static_cast<int64_t>(stamp), stamp};
+    snapshot = {static_cast<int>(packed & kQueueMask), static_cast<int64_t>(stamp), stamp,
+      (packed & kSettlingBit) != 0};
     return true;
   }
 
 private:
   static constexpr unsigned kQueueBits = 6;
-  static constexpr uint64_t kQueueMask = (1ULL << kQueueBits) - 1;
+  static constexpr uint64_t kSettlingBit = 1ULL << kQueueBits;
+  static constexpr uint64_t kQueueMask = kSettlingBit - 1;
+  static constexpr unsigned kSnapshotBits = kQueueBits + 1;
 
   struct JointFault
   {
@@ -268,9 +295,10 @@ private:
     // One atomic snapshot keeps the RT reader independent of the feedback
     // poller even when both wake at the same instant. Zero means fail closed.
     const auto stamp = static_cast<uint64_t>(snapshot_.received_mono_ns);
-    const bool encodable = stamp <= (std::numeric_limits<uint64_t>::max() >> kQueueBits);
+    const bool encodable = stamp <= (std::numeric_limits<uint64_t>::max() >> kSnapshotBits);
     const auto packed = (ready_ && fault() == Fault::None && deadline_ > 0 && encodable) ?
-      (stamp << kQueueBits) | static_cast<uint64_t>(snapshot_.queue_length) : 0;
+      (stamp << kSnapshotBits) | (stationary_frames_needed_ ? kSettlingBit : 0) |
+      static_cast<uint64_t>(snapshot_.queue_length) : 0;
     published_.store(packed, std::memory_order_release);
   }
 
@@ -293,6 +321,7 @@ private:
   uint64_t repeated_{0}, invalid_{0}, rejected_{0};
   int last_ms_{0};
   uint8_t last_counter_{0};
+  unsigned stationary_frames_needed_{0};
   bool have_flow_baseline_{false};
   bool ready_{false};
   std::atomic<Fault> fault_{Fault::None};
