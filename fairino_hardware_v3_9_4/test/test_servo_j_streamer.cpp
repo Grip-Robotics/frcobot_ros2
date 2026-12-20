@@ -232,6 +232,111 @@ void seal_native_state(ROBOT_STATE_PKG & state)
   }
 }
 
+class StationaryStart : public ::testing::Test
+{
+protected:
+  using Feedback = fairino_hardware::RegulatedQueueFeedback;
+  Feedback feedback;
+  ROBOT_STATE_PKG state{};
+  fairino_hardware::ServoJQueueSnapshot snapshot{};
+  static constexpr int64_t origin = 1000000000LL;
+  static constexpr int64_t deadline = origin + 120000000LL;
+
+  void arm()
+  {
+    state = {};
+    state.frame_head = 0x5a5a;
+    state.motion_done = state.rbtEnableState = state.robot_state = state.program_state = 1;
+    feedback.arm({0, -122.967, 0, 0, 0, 0}, deadline, origin);
+  }
+
+  void SetUp() override {arm();}
+
+  void observe(int ms, double speed, double position = -122.967)
+  {
+    state.robotTime.millisecond = ms;
+    ++state.frame_cnt;
+    state.jt_cur_pos[1] = position;
+    state.actual_qd[1] = speed;
+    seal_native_state(state);
+    feedback.observe(state, origin + ms * 1000000LL);
+  }
+};
+
+TEST_F(StationaryStart, SpeedExcursionAfterAdmissionRequiresThreeFreshFrames)
+{
+  // J2 native history from the December 18 pick, followed by synthetic settling.
+  state.frame_cnt = 121;
+  observe(6, -0.261061, -122.951);
+  observe(12, -0.261061, -122.954);
+  ASSERT_TRUE(feedback.read(snapshot));
+  EXPECT_FALSE(snapshot.settling);
+  ++state.frame_cnt;
+  observe(24, -0.500367, -122.959);
+  ASSERT_TRUE(feedback.read(snapshot));
+  EXPECT_TRUE(snapshot.settling);
+  EXPECT_EQ(snapshot.queue_length, 0);
+  observe(30, 0.1);
+  observe(36, 0.2);
+  feedback.observe(state, origin + 37000000LL);  // Duplicate SDK cache read.
+  ++state.check_sum;
+  feedback.observe(state, origin + 38000000LL);
+  ASSERT_TRUE(feedback.read(snapshot));
+  EXPECT_TRUE(snapshot.settling);
+  EXPECT_EQ(snapshot.received_mono_ns, origin + 36000000LL);
+  observe(42, -0.51);
+  observe(48, 0.5);
+  observe(54, -0.5);
+  ASSERT_TRUE(feedback.read(snapshot));
+  EXPECT_TRUE(snapshot.settling);
+  observe(60, 0);
+  ASSERT_TRUE(feedback.read(snapshot));
+  EXPECT_FALSE(snapshot.settling);
+  EXPECT_EQ(feedback.fault(), Feedback::Fault::None);
+}
+
+TEST_F(StationaryStart, SpeedCannotHidePositionOrNonfiniteFaultOnAnotherAxis)
+{
+  state.jt_cur_pos[5] = 0.501;
+  observe(6, 0.565633);
+  EXPECT_EQ(feedback.fault(), Feedback::Fault::JointState);
+  EXPECT_NE(feedback.describe_latched_fault().find("J6:"), std::string::npos);
+  arm();
+  state.actual_qd[4] = std::numeric_limits<double>::quiet_NaN();
+  observe(12, 0.565633);
+  EXPECT_EQ(feedback.fault(), Feedback::Fault::JointState);
+  EXPECT_NE(feedback.describe_latched_fault().find("J5:"), std::string::npos);
+  EXPECT_FALSE(feedback.read(snapshot));
+}
+
+TEST_F(StationaryStart, ControllerMustStayIdleAndHealthyDuringConfirmation)
+{
+  for (int failure : {0, 1, 2}) {
+    SCOPED_TRACE(failure);
+    arm();
+    observe(6, 0.565633);
+    if (failure == 0) {state.motion_done = 0;}
+    if (failure == 1) {state.mc_queue_len = 1;}
+    if (failure == 2) {state.EmergencyStop = 1;}
+    observe(12, 0.1);
+    EXPECT_EQ(feedback.fault(), Feedback::Fault::ControllerState);
+    EXPECT_FALSE(feedback.read(snapshot));
+  }
+}
+
+TEST_F(StationaryStart, ConfirmationCannotFinishInsideServoMoveStartLead)
+{
+  observe(82, -0.500367);
+  observe(88, 0);
+  observe(94, 0);
+  observe(100, 0);
+  ASSERT_TRUE(feedback.read(snapshot));
+  EXPECT_TRUE(snapshot.settling);
+  observe(106, -0.500367);
+  EXPECT_EQ(feedback.fault(), Feedback::Fault::JointState);
+  EXPECT_FALSE(feedback.read(snapshot));
+}
+
 TEST(RegulatedQueueFeedback, MissingEndOnlyRecoversOnFreshStationaryNewGoal)
 {
   using Feedback = fairino_hardware::RegulatedQueueFeedback;
@@ -1837,6 +1942,83 @@ TEST(ServoJQueue, SDKStallAbortsWithoutCatchupCommand)
   EXPECT_EQ(result.samples_sent, 1U);
   EXPECT_EQ(robot.commands.size(), 1U);
   EXPECT_EQ(std::count(robot.calls.begin(), robot.calls.end(), "stop"), 1);
+}
+
+fairino_hardware::ServoJStreamRequest center_request(int64_t deadline)
+{
+  auto request = queue_request();
+  request.first_send_deadline_mono_ns = deadline;
+  for (size_t j2 = 1; j2 < request.joints_deg.size(); j2 += 6) {
+    request.joints_deg[j2] -= 122.967;
+  }
+  return request;
+}
+
+TEST_F(StationaryStart, PrefillSpeedExcursionSettlesWithoutShiftingFirstSend)
+{
+  FakeClock clock;
+  QueueModelRobot robot(clock);
+  auto config = robot.config();
+  const auto request = center_request(deadline);
+  // The prefill fault occurred on the first native observation.
+  observe(6, 0.565633, -122.978);
+  observe(12, -0.174);
+  clock.now = origin + 12000000LL;
+  ASSERT_TRUE(feedback.read(snapshot));
+  ASSERT_TRUE(snapshot.settling);
+  int next_ms = 18;
+  config.queue.read = [&](auto & out) {
+      if (clock.now >= deadline) {
+        const bool ok = robot.read(out);
+        out.sequence = out.received_mono_ns;
+        return ok;
+      }
+      if (clock.now >= origin + next_ms * 1000000LL) {
+        observe(next_ms, 0.1);
+        next_ms += 6;
+      }
+      return feedback.read(out);
+    };
+  fairino_hardware::ServoJStreamer streamer(robot, clock, config);
+  std::string reason;
+  ASSERT_TRUE(streamer.reserve(request, reason)) << reason;
+  const auto result = streamer.run_reserved(request);
+  ASSERT_TRUE(result.success) << result.message;
+  EXPECT_EQ(robot.started_at, deadline - 20000000LL);
+  ASSERT_FALSE(robot.commands.empty());
+  EXPECT_EQ(robot.commands.front().first, deadline);
+}
+
+TEST_F(StationaryStart, SustainedOrStaleSpeedExcursionNeverStarts)
+{
+  for (bool stale : {false, true}) {
+    SCOPED_TRACE(stale);
+    arm();
+    FakeClock clock;
+    QueueModelRobot robot(clock);
+    auto config = robot.config();
+    const auto request = center_request(deadline);
+    observe(6, 0.1);
+    observe(12, 0.1);
+    clock.now = origin + 12000000LL;
+    int next_ms = 18;
+    config.queue.read = [&](auto & out) {
+        if (clock.now >= origin + next_ms * 1000000LL && (!stale || next_ms == 18)) {
+          observe(next_ms, -0.500367);
+          next_ms += 6;
+        }
+        return feedback.read(out);
+      };
+    fairino_hardware::ServoJStreamer streamer(robot, clock, config);
+    std::string reason;
+    ASSERT_TRUE(streamer.reserve(request, reason)) << reason;
+    const auto result = streamer.run_reserved(request);
+    EXPECT_FALSE(result.success);
+    EXPECT_NE(result.message.find(stale ? "older than 50 ms" : "did not settle"), std::string::npos);
+    EXPECT_TRUE(robot.calls.empty());
+    EXPECT_EQ(result.samples_sent, 0U);
+    EXPECT_LE(clock.now, deadline - 20000000LL);
+  }
 }
 
 TEST(ServoJAbsoluteStart, FrozenDeadlineWaitsWithShortActiveSessionLead)

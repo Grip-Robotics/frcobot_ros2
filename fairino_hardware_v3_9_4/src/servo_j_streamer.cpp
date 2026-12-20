@@ -361,7 +361,7 @@ ServoJStreamMetrics ServoJStreamer::run_reserved(
   const bool queue_enabled = config_.queue.enabled;
   ServoJQueueSnapshot queue_snapshot{};
   const uint64_t previous_session_sequence = last_queue_snapshot_.sequence;
-  auto read_queue = [&]() -> const char * {
+  auto read_queue = [&](bool allow_settling = false) -> const char * {
       try {
         if (!config_.queue.read(queue_snapshot)) {return "Queue feedback unavailable or faulted";}
       } catch (...) {return "Queue feedback callback failed";}
@@ -376,12 +376,16 @@ ServoJStreamMetrics ServoJStreamer::run_reserved(
         metrics.stale_queue_length = queue_snapshot.queue_length;
         return "Queue feedback older than 50 ms";
       }
+      if (queue_snapshot.settling && !allow_settling) {
+        return "Stationary confirmation missing at ServoMoveStart";
+      }
       const auto & previous = last_queue_snapshot_;
       if (queue_snapshot.sequence < previous.sequence ||
         queue_snapshot.received_mono_ns < previous.received_mono_ns ||
         (queue_snapshot.sequence == previous.sequence &&
         (queue_snapshot.received_mono_ns != previous.received_mono_ns ||
-        queue_snapshot.queue_length != previous.queue_length)) ||
+        queue_snapshot.queue_length != previous.queue_length ||
+        queue_snapshot.settling != previous.settling)) ||
         (queue_snapshot.sequence > previous.sequence && previous.sequence != 0 &&
         queue_snapshot.received_mono_ns <= previous.received_mono_ns))
       {return "Nonmonotonic or inconsistent queue feedback";}
@@ -389,7 +393,9 @@ ServoJStreamMetrics ServoJStreamer::run_reserved(
       return nullptr;
     };
   if (queue_enabled) {
-    const auto failure = read_queue();
+    const bool scheduled = request.first_send_deadline_mono_ns > 0 ||
+      config_.queue.first_send_deadline_mono_ns;
+    const auto failure = read_queue(scheduled);
     if (failure || queue_snapshot.queue_length != 0 ||
       queue_snapshot.sequence <= previous_session_sequence)
     {
@@ -404,17 +410,19 @@ ServoJStreamMetrics ServoJStreamer::run_reserved(
   }
 
   int64_t first_deadline_ns = request.first_send_deadline_mono_ns;
-  auto wait_empty_until = [&](int64_t until) -> const char * {
+  auto wait_empty_until = [&](int64_t until, bool before_start) -> const char * {
       for (;;) {
         if (cancel_requested_.load()) {
           metrics.cancelled = true;
           return "ServoJ stream cancelled while waiting for absolute start";
         }
-        if (const auto failure = read_queue()) {return failure;}
+        if (const auto failure = read_queue(before_start)) {return failure;}
         if (queue_snapshot.queue_length != 0) {return "Queue became nonempty before first send";}
         const int64_t now = clock_.now_nanoseconds();
         if (now < 0) {return "Absolute start monotonic clock failed";}
-        if (now >= until) {return nullptr;}
+        if (now >= until) {
+          return queue_snapshot.settling ? "Joints did not settle before ServoMoveStart" : nullptr;
+        }
         if (clock_.sleep_until(now + std::min<int64_t>(until - now, 1000000LL)) != 0) {
           return "Absolute start clock_nanosleep failed";
         }
@@ -431,13 +439,13 @@ ServoJStreamMetrics ServoJStreamer::run_reserved(
   if (first_deadline_ns != 0) {
     metrics.first_send_deadline_mono_ns = first_deadline_ns;
     const int64_t now = clock_.now_nanoseconds();
-    if (now < 0 || first_deadline_ns <= now || first_deadline_ns - now < 20000000LL ||
+    if (now < 0 || first_deadline_ns <= now || first_deadline_ns - now < kServoMoveStartLeadNs ||
       first_deadline_ns - now > 5000000000LL)
     {
       metrics.message = "Absolute first-send deadline requires 20 ms to 5 seconds of lead time";
       return metrics;
     }
-    if (const auto failure = wait_empty_until(first_deadline_ns - 20000000LL)) {
+    if (const auto failure = wait_empty_until(first_deadline_ns - kServoMoveStartLeadNs, true)) {
       metrics.message = failure;
       return metrics;
     }
@@ -473,7 +481,7 @@ ServoJStreamMetrics ServoJStreamer::run_reserved(
       finish_with_stop_and_end(metrics, communication_type);
       return metrics;
     }
-    if (const auto failure = wait_empty_until(first_deadline_ns)) {
+    if (const auto failure = wait_empty_until(first_deadline_ns, false)) {
       metrics.message = failure;
       finish_with_stop_and_end(metrics, communication_type);
       return metrics;

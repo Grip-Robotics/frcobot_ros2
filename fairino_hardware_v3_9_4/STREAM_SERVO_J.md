@@ -465,6 +465,16 @@ The fault reports the age at the failed check, the last queue depth, the maximum
 poll gap and SDK read duration for the goal, and counts of repeated, invalid
 and non-progressing observations.
 
+Before the scheduled ServoMoveStart window, a speed above 0.5 deg/s in
+magnitude restarts stationary confirmation if the controller reports motion
+done, an empty queue, healthy replies and all six positions within 0.5 deg
+of their starting targets. The sender keeps monitoring fresh feedback while
+it waits. Three distinct, progressing frames must then meet both bounds on
+all axes before the 20 ms startup window begins. Repeated or rejected frames
+cannot count. Incomplete confirmation blocks startup without changing the
+first-send deadline. The original speed check applies throughout the 20 ms
+window before the first send.
+
 Finite reported speeds during motion have no magnitude cutoff. The driver
 still checks stationary starts, finite joint feedback, controller faults,
 queue depth and freshness, and the commanded trajectory limits.
